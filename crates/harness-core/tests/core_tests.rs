@@ -456,3 +456,99 @@ fn optional_ca_files_respect_overrides_and_codex_isolation() {
     assert!(!env.contains_key("CODEX_HOME"));
     assert!(!build("pi", &inherited).contains_key("CODEX_CA_CERTIFICATE"));
 }
+
+#[test]
+fn endpoint_headers_reach_metadata_and_partition_discovery_cache() {
+    let server = FixtureServer::start(FixtureConfig::openai("fixture", None)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let mut ep = EndpointConfig {
+        base_url: server.base_url(),
+        headers: BTreeMap::from([("X-Workload".into(), "interactive".into())]),
+        auth: AuthConfig::None,
+        ..Default::default()
+    };
+    let auth = resolve_auth(&ep, &paths).unwrap();
+    let discover = |ep: &EndpointConfig| {
+        discover_catalog(ep, &auth, &ModelDefaults::default(), &[], &paths, false).unwrap()
+    };
+    let catalog = discover(&ep);
+    assert!(
+        !serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("interactive")
+    );
+    let first = server.requests();
+    assert!(!first.is_empty());
+    assert!(
+        first
+            .iter()
+            .all(|r| r.headers["x-workload"] == "interactive")
+    );
+    discover(&ep);
+    assert_eq!(server.requests().len(), first.len());
+    ep.headers.clear();
+    discover(&ep);
+    let requests = server.requests();
+    assert!(requests.len() > first.len());
+    assert!(
+        requests[first.len()..]
+            .iter()
+            .all(|r| !r.headers.contains_key("x-workload"))
+    );
+}
+
+#[test]
+fn endpoint_headers_stay_with_the_selected_url() {
+    let cfg: WorkspaceConfig = toml::from_str(
+        r#"
+        [endpoints.demo]
+        base_url = "https://example.com/v1"
+        anthropic_base_url = "https://example.com/messages"
+        [endpoints.demo.headers]
+        X-Workload = "interactive"
+    "#,
+    )
+    .unwrap();
+    let resolve = |url| {
+        cfg.resolve_endpoint("pi", Some("demo"), Some(url), None, None)
+            .unwrap()
+    };
+    let selected = resolve("https://example.com/v1/");
+    assert_eq!(selected.headers["X-Workload"], "interactive");
+    let other = resolve("https://other.example/v1");
+    assert!(other.headers.is_empty());
+    assert!(other.anthropic_base_url.is_none());
+}
+
+#[test]
+fn reject_reserved_duplicate_or_interpreted_headers_without_echoing_values() {
+    for (name, value) in [
+        ("AUTHORIZATION", "private"),
+        ("x-Api-Key", "private"),
+        ("Cookie", "private"),
+        ("Host", "private"),
+        ("Transfer-Encoding", "private"),
+        ("Content-Length", "private"),
+        ("X-Bad:Name", "private"),
+        ("x-note", "private\r\nOther: injected"),
+        ("X-Note", "!private"),
+        ("X-Note", "$private"),
+        ("x-workload", "private"),
+    ] {
+        let mut cfg = WorkspaceConfig::default();
+        let ep = cfg.endpoints.get_mut("local").unwrap();
+        ep.headers.insert("X-Workload".into(), "interactive".into());
+        ep.headers.insert(name.into(), value.into());
+        let err = cfg
+            .resolve_endpoint(
+                "pi",
+                Some("local"),
+                Some("http://127.0.0.1:4000/v1"),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(!err.to_string().contains("private"));
+    }
+}

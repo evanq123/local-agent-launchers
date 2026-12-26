@@ -27,6 +27,7 @@ fn openclaude_uses_isolated_home_and_generic_profiles_without_hardcoded_models()
     let m2 = ModelInfo::synthetic("custom-big-model", &ModelDefaults::default(), &overrides);
 
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "ollama".into(),
         base_url: "http://127.0.0.1:11434/v1".into(),
         ..Default::default()
@@ -57,6 +58,7 @@ fn openclaude_uses_isolated_home_and_generic_profiles_without_hardcoded_models()
     .unwrap();
     assert_eq!(env["CLAUDE_CONFIG_DIR"], home.display().to_string());
     assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:11434");
+    assert_eq!(env["ANTHROPIC_CUSTOM_HEADERS"], "X-Workload: interactive");
     assert!(!env.contains_key("ANTHROPIC_API_KEY"));
     assert!(!env.contains_key("OTEL_EXPORTER_OTLP_ENDPOINT"));
 

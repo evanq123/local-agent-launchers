@@ -121,7 +121,7 @@ pub fn configure(
         entries.push(entry);
     }
 
-    let models_doc = json!({
+    let mut models_doc = json!({
         "providers": {
             OMP_PROVIDER: {
                 "baseUrl": endpoint.normalized_base_url(),
@@ -137,6 +137,9 @@ pub fn configure(
             }
         }
     });
+    if !endpoint.headers.is_empty() {
+        models_doc["providers"][OMP_PROVIDER]["headers"] = json!(endpoint.headers);
+    }
     let models_yaml = serde_yaml_ng::to_string(&models_doc)
         .map_err(|e| Error::msg(format!("Failed serializing OMP models.yml: {e}")))?;
     atomic_write_str(&home.join("models.yml"), &models_yaml, 0o600)?;

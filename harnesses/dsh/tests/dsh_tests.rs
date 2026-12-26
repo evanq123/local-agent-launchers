@@ -20,6 +20,7 @@ fn dsh_preserves_external_orca_hooks_and_writes_clean_managed_blocks() {
 
     let m = ModelInfo::synthetic("qwen3:32b", &ModelDefaults::default(), &[]);
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "ollama".into(),
         base_url: "http://127.0.0.1:11434/v1".into(),
         ..Default::default()
@@ -30,6 +31,7 @@ fn dsh_preserves_external_orca_hooks_and_writes_clean_managed_blocks() {
 
     let patch = fs::read_to_string(home.join("cordis.patch.yml")).unwrap();
     assert!(patch.contains("orca-managed-dsh-hooks"));
+    assert!(patch.contains("X-Workload: interactive"));
     assert!(patch.contains("llm-harnesses-managed-dsh"));
     assert!(!patch.contains("llmctl"));
     assert!(patch.contains("http://127.0.0.1:11434/v1"));

@@ -171,7 +171,7 @@ pub fn configure(
     let mut rows = privacy_base_rows(cloud);
     let timeout_ms = (endpoint.generation_timeout_secs.max(1800) + 60) * 1000;
     if !model_entries.is_empty() {
-        rows.push(json!({
+        let mut adapter = json!({
             "id": "llm-pi-ai",
             "config": {
                 "providers": {
@@ -190,7 +190,11 @@ pub fn configure(
                     }
                 }
             }
-        }));
+        });
+        if !endpoint.headers.is_empty() {
+            adapter["config"]["providers"][DSH_PROVIDER]["headers"] = json!(endpoint.headers);
+        }
+        rows.push(adapter);
     }
 
     let effective = selected

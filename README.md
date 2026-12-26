@@ -28,7 +28,7 @@ All 9 harnesses run **unmodified upstream releases** (no forks to maintain). Eve
 ```sh
 llm-harnesses self-update --check
 llm-harnesses self-update
-llm-harnesses self-update --version 0.3.1
+llm-harnesses self-update --version 0.4.0
 llm-harnesses self-rollback
 ```
 
@@ -96,6 +96,25 @@ openclaude config init   # or: llm-harnesses config init
 ```
 
 See [`examples/config.example.toml`](examples/config.example.toml) for named endpoints, keyless/env/file auth, model capability overrides (glob patterns), and opt-in cloud providers.
+
+### Custom endpoint headers
+
+Set literal, **nonsecret** HTTP headers on a named endpoint. All nine wrappers send them during model discovery and use each client's native settings for generation. The separate Messages URL, when configured, receives the same headers and credential. Only configure trusted destinations.
+
+```toml
+[endpoints.team]
+base_url = "https://gateway.example.com/v1"
+anthropic_base_url = "https://gateway.example.com/anthropic"
+auth = { mode = "file", path = ".runtime/credentials/team/key" }
+
+[endpoints.team.headers]
+X-Workload = "interactive"
+X-Project = "example"
+```
+
+Select the profile with `--endpoint team`. Relative credential paths resolve from the wrapper config directory, with the legacy workspace root checked first if configured. A different base URL supplied at launch clears profile headers, explicit profile authentication and the separate Messages URL. Discovery caches are separated by header values.
+
+Clients can save these headers in generated settings. Keep keys in the separate `auth` file (mode `0600` in a `0700` directory). Use letters, digits and hyphens for names and single-line printable ASCII values. The wrappers reject case-insensitive duplicates, reserved authentication and transport headers, surrounding whitespace, dollar signs and leading `!` to prevent native clients from interpreting values as variables or commands.
 
 ### Private certificate authorities
 

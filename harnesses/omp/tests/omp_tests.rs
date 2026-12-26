@@ -13,6 +13,7 @@ fn omp_configures_isolated_home_and_toggles_offline_with_cloud_policy() {
     let home = paths.harness_home("omp");
     let m = ModelInfo::synthetic("qwen3:32b", &ModelDefaults::default(), &[]);
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "ollama".into(),
         base_url: "http://127.0.0.1:11434/v1".into(),
         ..Default::default()
@@ -22,6 +23,12 @@ fn omp_configures_isolated_home_and_toggles_offline_with_cloud_policy() {
     assert_eq!(native_selection(&home).as_deref(), Some("qwen3:32b"));
     let local_cfg = fs::read_to_string(home.join("config.yml")).unwrap();
     assert!(local_cfg.contains("offline: true"));
+    let models: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(home.join("models.yml")).unwrap()).unwrap();
+    assert_eq!(
+        models["providers"]["llm"]["headers"]["X-Workload"],
+        "interactive"
+    );
 
     let cloud = CloudPolicy::resolve(
         &CloudConfig {

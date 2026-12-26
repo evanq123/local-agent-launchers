@@ -157,6 +157,29 @@ pub fn configure(
     provider["base_url"] = value(endpoint.normalized_base_url());
     provider["env_key"] = value("LLM_GATEWAY_API_KEY");
     provider["wire_api"] = value(endpoint.wire_api.as_codex_str());
+    // Preserve hand-written provider headers in existing isolated homes.
+    const HEADER_MARKER: &str = "# managed by llm-harnesses";
+    let managed = provider
+        .get("http_headers")
+        .and_then(Item::as_value)
+        .and_then(|v| v.decor().suffix())
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| s.trim() == HEADER_MARKER);
+    if managed {
+        provider.remove("http_headers");
+    } else if provider.contains_key("http_headers") && !endpoint.headers.is_empty() {
+        return Err(Error::msg(
+            "Move custom model_providers.llm.http_headers into the endpoint profile first",
+        ));
+    }
+    if !endpoint.headers.is_empty() {
+        let mut headers = toml_edit::InlineTable::new();
+        for (k, v) in &endpoint.headers {
+            headers.insert(k, v.as_str().into());
+        }
+        headers.decor_mut().set_suffix(format!(" {HEADER_MARKER}"));
+        provider["http_headers"] = value(headers);
+    }
     provider["requires_openai_auth"] = value(false);
     provider["supports_websockets"] = value(false);
     let timeout_ms = ((endpoint.generation_timeout_secs.max(1800) + 60) * 1000) as i64;

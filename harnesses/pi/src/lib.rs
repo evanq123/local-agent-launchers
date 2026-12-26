@@ -125,7 +125,7 @@ pub fn configure(
         json!({})
     };
 
-    let local_provider = json!({
+    let mut local_provider = json!({
         "api": "openai-completions",
         "baseUrl": endpoint.normalized_base_url(),
         "apiKey": "$LLM_GATEWAY_API_KEY",
@@ -137,6 +137,9 @@ pub fn configure(
         "models": entries,
     });
 
+    if !endpoint.headers.is_empty() {
+        local_provider["headers"] = json!(endpoint.headers);
+    }
     if cloud.is_local_only() {
         if let Some(existing) = data.get("providers").and_then(|v| v.as_object())
             && existing.keys().any(|k| k != PI_PROVIDER) {

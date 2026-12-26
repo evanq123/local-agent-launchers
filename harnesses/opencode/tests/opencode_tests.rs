@@ -16,6 +16,7 @@ fn opencode2_isolates_xdg_home_and_honors_cloud_policy() {
 
     assert!(cfg_file.starts_with(&home));
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "ollama".into(),
         base_url: "http://127.0.0.1:11434/v1".into(),
         ..Default::default()
@@ -47,6 +48,11 @@ fn opencode2_isolates_xdg_home_and_honors_cloud_policy() {
 
     assert_eq!(env["XDG_CONFIG_HOME"], home.join("config").display().to_string());
     assert!(env.contains_key("ANTHROPIC_API_KEY"));
+    let headers: serde_json::Value =
+        serde_json::from_str(&env["OPENCODE_HARNESS_HEADERS"]).unwrap();
+    assert_eq!(headers["X-Workload"], "interactive");
+    assert_eq!(env["LLM_ENDPOINT"], ep.name);
+    assert_eq!(env["LLM_GATEWAY_URL"], ep.base_url);
     assert!(!env.contains_key("OPENAI_API_KEY"));
     let policy: serde_json::Value =
         serde_json::from_str(&env["OPENCODE_HARNESS_CLOUD_POLICY"]).unwrap();
@@ -85,4 +91,47 @@ fn plugin_uri_handles_verbatim_drive_and_network_paths() {
     for path in [r"\\server\share\router-v2", r"\\?\UNC\server\share\router-v2"] {
         assert_eq!(file_uri(Path::new(path)).unwrap(), "file://server/share/router-v2");
     }
+}
+
+#[test]
+fn plugin_registers_headers_on_the_provider_itself() {
+    let Some(node) = harness_core::platform::which("node") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin = ensure_router_plugin(&HarnessPaths::from_root(tmp.path())).unwrap();
+    fs::write(
+        plugin.join("catalog.json"),
+        r#"{"gateway_status":"ready","gateway_url":"https://example.com/v1","models":[]}"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(node)
+        .current_dir(plugin)
+        .env_remove("LLM_GATEWAY_API_KEY")
+        .env(
+            "OPENCODE_HARNESS_HEADERS",
+            r#"{"X-Workload":"interactive"}"#,
+        )
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+            import router from './index.mjs'
+            import assert from 'node:assert/strict'
+            let info
+            await router.setup({
+              options: {catalogFile: 'catalog.json'},
+              provider: {transform: fn => fn({list: () => [], add: v => {info = v.info}})}
+            })
+            assert.deepEqual(info.headers, {'X-Workload': 'interactive'})
+            assert.equal(info.settings.headers, undefined)
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

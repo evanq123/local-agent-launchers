@@ -32,6 +32,7 @@ export default {
       if (!gateway) return
       const {catalog, apiKey, models, disableTimeouts} = gateway
       const settings = {provider: 'llm', baseURL: catalog.gateway_url, apiKey}
+      const headers = JSON.parse(process.env.OPENCODE_HARNESS_HEADERS || '{}')
       if (disableTimeouts) {
         settings.timeout = false
         settings.headerTimeout = false
@@ -44,6 +45,7 @@ export default {
           activation: 'enabled',
           package: '@opencode/ai/providers/openai-compatible',
           settings,
+          ...(Object.keys(headers).length ? {headers} : {}),
         },
         models,
       })

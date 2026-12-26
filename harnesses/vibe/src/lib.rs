@@ -154,6 +154,13 @@ pub fn configure(
     prov["api_key_env_var"] = value("LLM_GATEWAY_API_KEY");
     prov["api_style"] = value("openai");
     prov["backend"] = value("generic");
+    if !endpoint.headers.is_empty() {
+        let mut headers = toml_edit::InlineTable::new();
+        for (k, v) in &endpoint.headers {
+            headers.insert(k, v.as_str().into());
+        }
+        prov["extra_headers"] = value(headers);
+    }
     providers.push(prov);
     doc["providers"] = Item::ArrayOfTables(providers);
 

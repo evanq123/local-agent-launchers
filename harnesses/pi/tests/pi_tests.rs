@@ -15,6 +15,7 @@ fn pi_isolates_home_seeds_permissions_and_respects_cloud_opt_in() {
 
     let m = ModelInfo::synthetic("llama3.3", &ModelDefaults::default(), &[]);
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "local".into(),
         base_url: "http://127.0.0.1:8080/v1".into(),
         ..Default::default()
@@ -22,6 +23,12 @@ fn pi_isolates_home_seeds_permissions_and_respects_cloud_opt_in() {
 
     configure(&home, std::slice::from_ref(&m), &ep, &CloudPolicy::default(), &paths, true).unwrap();
     assert!(home.join("extensions/pi-permission-system/config.json").is_file());
+    let models: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join("models.json")).unwrap()).unwrap();
+    assert_eq!(
+        models["providers"][PI_PROVIDER]["headers"]["X-Workload"],
+        "interactive"
+    );
     assert!(!home.join("extensions/approve-for-me.ts").exists());
     assert!(!home.join("extensions/approve-for-me/config.json").exists());
     assert_eq!(native_selection(&home).as_deref(), Some("llama3.3"));

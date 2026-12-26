@@ -20,6 +20,7 @@ fn vibe_preserves_user_prefs_and_gates_mistral_cloud_by_policy() {
 
     let m = ModelInfo::synthetic("devstral-local", &ModelDefaults::default(), &[]);
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "local".into(),
         base_url: "http://127.0.0.1:8080/v1".into(),
         ..Default::default()
@@ -36,6 +37,11 @@ fn vibe_preserves_user_prefs_and_gates_mistral_cloud_by_policy() {
     assert_eq!(native_selection(&home).as_deref(), Some("devstral-local"));
     let text = fs::read_to_string(&cfg_path).unwrap();
     assert!(text.contains("enable_mcp = true"));
+    let config: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(
+        config["providers"][0]["extra_headers"]["X-Workload"].as_str(),
+        Some("interactive")
+    );
     assert!(text.contains("enable_auto_approve = false"));
     assert!(text.contains("custom_user_flag = \"keep-me\""));
     assert!(text.contains("enable_model_catalog = false"));

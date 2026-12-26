@@ -56,6 +56,9 @@ fn qwen_capabilities(model: &ModelInfo, endpoint: &EndpointConfig, effort: Optio
         generation["streamIdleTimeoutMs"] = json!(0);
     }
 
+    if !endpoint.headers.is_empty() {
+        generation["customHeaders"] = json!(endpoint.headers);
+    }
     let mut result = json!({"generationConfig": generation});
     let Some(ref profile) = model.reasoning else {
         if let Some(lvl) = effort {

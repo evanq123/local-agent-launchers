@@ -15,6 +15,7 @@ fn opencodex_supports_chat_and_responses_wire_api_in_isolated_codex_home() {
 
     let m = ModelInfo::synthetic("qwen3:32b", &ModelDefaults::default(), &[]);
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "ollama".into(),
         base_url: "http://127.0.0.1:11434/v1".into(),
         wire_api: WireApi::Chat,
@@ -28,6 +29,19 @@ fn opencodex_supports_chat_and_responses_wire_api_in_isolated_codex_home() {
     assert!(toml_text.contains(r#"wire_api = "chat""#));
     assert!(toml_text.contains("http://127.0.0.1:11434/v1"));
     assert!(toml_text.contains("opencodex_model_router"));
+    let config: toml::Value = toml::from_str(&toml_text).unwrap();
+    assert_eq!(
+        config["model_providers"]["llm"]["http_headers"]["X-Workload"].as_str(),
+        Some("interactive")
+    );
+    let mut other = ep.clone();
+    other.headers.clear();
+    configure(&home, &[], None, &other, true).unwrap();
+    assert!(
+        !fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .contains("X-Workload")
+    );
     assert!(!toml_text.contains("llm_harnesses.router_plugin"));
 
     let env = build_env(

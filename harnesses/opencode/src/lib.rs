@@ -130,6 +130,13 @@ pub fn build_env(
     }
     env.insert("LLM_GATEWAY_API_KEY".into(), api_key.to_string());
     env.insert("OPENCODE_HARNESS_ENDPOINT_NAME".into(), endpoint.name.clone());
+    // The plugin launches a separate catalog command. Keep it on the selected endpoint.
+    env.insert("LLM_ENDPOINT".into(), endpoint.name.clone());
+    env.insert("LLM_GATEWAY_URL".into(), endpoint.normalized_base_url());
+    env.insert(
+        "OPENCODE_HARNESS_HEADERS".into(),
+        serde_json::to_string(&endpoint.headers)?,
+    );
     env.insert(
         "OPENCODE_HARNESS_DISABLE_TIMEOUTS".into(),
         if endpoint.disable_client_timeouts { "1" } else { "0" }.into(),

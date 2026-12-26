@@ -169,6 +169,9 @@ pub fn configure(
         "key_env": "LLM_GATEWAY_API_KEY",
         "discover_models": false,
     });
+    if !endpoint.headers.is_empty() {
+        llm_provider_cfg["extra_headers"] = json!(endpoint.headers);
+    }
     if !default_local.is_empty() {
         llm_provider_cfg["default_model"] = json!(default_local);
     }

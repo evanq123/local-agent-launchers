@@ -14,6 +14,7 @@ fn qwencode_applies_universal_timeouts_without_sparks_prefix_hack() {
 
     let m = ModelInfo::synthetic("local-qwen-coder", &ModelDefaults::default(), &[]);
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "local".into(),
         base_url: "http://127.0.0.1:8080/v1".into(),
         disable_client_timeouts: true,
@@ -35,6 +36,7 @@ fn qwencode_applies_universal_timeouts_without_sparks_prefix_hack() {
         serde_json::from_str(&fs::read_to_string(home.join("settings.json")).unwrap()).unwrap();
     let gen_cfg = &data["modelProviders"]["llm"][0]["generationConfig"];
     assert_eq!(gen_cfg["timeout"], 0);
+    assert_eq!(gen_cfg["customHeaders"]["X-Workload"], "interactive");
     assert_eq!(gen_cfg["streamIdleTimeoutMs"], 0);
     assert_eq!(gen_cfg["reasoning"]["effort"], "high");
 }

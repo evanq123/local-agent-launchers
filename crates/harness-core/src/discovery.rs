@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::auth::ResolvedAuth;
 use crate::config::{EndpointConfig, ModelDefaults, ModelOverrideRule};
-use crate::http_client::get_json;
+use crate::http_client::get_json_with_headers;
 use crate::paths::HarnessPaths;
 use crate::platform::write_json_pretty;
 use crate::reasoning::ReasoningProfile;
@@ -186,6 +186,12 @@ fn endpoint_cache_key(endpoint: &EndpointConfig) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(normalize_url_key(&endpoint.normalized_base_url()).as_bytes());
+    for (name, value) in &endpoint.headers {
+        hasher.update([0]);
+        hasher.update(name.to_ascii_lowercase());
+        hasher.update([0]);
+        hasher.update(value);
+    }
     let hex = format!("{:x}", hasher.finalize());
     format!("{}-{}", endpoint.name, &hex[..12])
 }
@@ -227,9 +233,10 @@ pub fn discover_catalog(
 
     let bearer = auth.bearer_token.as_deref();
     let timeout = endpoint.discovery_timeout_secs;
+    let get = |path: &str, seconds| get_json_with_headers(path, bearer, seconds, &endpoint.headers);
 
     let live_result = (|| -> Result<Catalog> {
-        let listing = get_json(&format!("{url}/models"), bearer, timeout)?;
+        let listing = get(&format!("{url}/models"), timeout)?;
         let rows = listing
             .get("data")
             .and_then(|v| v.as_array())
@@ -241,7 +248,7 @@ pub fn discover_catalog(
         let mut litellm_info: BTreeMap<String, Value> = BTreeMap::new();
         let legacy_base = (root_base != url).then_some(root_base);
         for base in std::iter::once(url.as_str()).chain(legacy_base) {
-            let Ok(resp) = get_json(&format!("{base}/model/info"), bearer, timeout.min(2)) else {
+            let Ok(resp) = get(&format!("{base}/model/info"), timeout.min(2)) else {
                 continue;
             };
             let Some(info) = resp.get("data").and_then(Value::as_array) else {
@@ -259,7 +266,7 @@ pub fn discover_catalog(
             }
         }
 
-        let llamacpp_ctx: Option<u64> = get_json(&format!("{root_base}/props"), bearer, timeout.min(2))
+        let llamacpp_ctx: Option<u64> = get(&format!("{root_base}/props"), timeout.min(2))
             .ok()
             .and_then(|v| {
                 v.get("default_generation_settings")

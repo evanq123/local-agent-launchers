@@ -103,6 +103,9 @@ pub struct EndpointConfig {
     pub wire_api: WireApi,
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Non-secret, literal HTTP metadata for this endpoint only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub catalog_file: Option<String>,
     #[serde(default = "default_discovery_timeout")]
@@ -143,6 +146,7 @@ impl Default for EndpointConfig {
             anthropic_base_url: None,
             wire_api: WireApi::Responses,
             auth: AuthConfig::Auto,
+            headers: BTreeMap::new(),
             catalog_file: None,
             discovery_timeout_secs: default_discovery_timeout(),
             generation_timeout_secs: default_generation_timeout(),
@@ -153,6 +157,71 @@ impl Default for EndpointConfig {
 }
 
 impl EndpointConfig {
+    fn validate_headers(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in &self.headers {
+            let lower = name.to_ascii_lowercase();
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || !seen.insert(lower.clone())
+            {
+                return Err(Error::msg("Invalid or duplicate endpoint header name"));
+            }
+            if matches!(
+                lower.as_str(),
+                "host"
+                    | "connection"
+                    | "keep-alive"
+                    | "transfer-encoding"
+                    | "content-length"
+                    | "upgrade"
+                    | "trailer"
+                    | "te"
+                    | "accept"
+                    | "accept-encoding"
+                    | "content-type"
+                    | "content-encoding"
+                    | "expect"
+                    | "forwarded"
+                    | "cookie"
+                    | "set-cookie"
+                    | "authorization"
+                    | "api-key"
+                    | "x-api-key"
+                    | "x-bf-vk"
+                    | "x-real-ip"
+                    | "constructor"
+                    | "prototype"
+                    | "x-bf-key"
+                    | "x-bf-virtual-key"
+            ) || lower.starts_with("proxy-")
+                || lower.starts_with("x-forwarded-")
+                || lower.ends_with("-api-key")
+                || lower.ends_with("-token")
+                || lower.ends_with("-apikey")
+                || lower.ends_with("-auth")
+                || lower.ends_with("-authorization")
+                || lower.ends_with("-secret")
+            {
+                return Err(Error::msg(
+                    "Endpoint headers cannot override authentication or transport",
+                ));
+            }
+            // Some clients evaluate !commands and $variables in provider values.
+            if value.is_empty()
+                || value.trim() != value
+                || value.starts_with('!')
+                || value.contains('$')
+                || !value.bytes().all(|b| (32..=126).contains(&b))
+            {
+                return Err(Error::msg(
+                    "Endpoint headers require literal printable ASCII values",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn normalized_base_url(&self) -> String {
         self.base_url.trim().trim_end_matches('/').to_string()
     }
@@ -382,6 +451,7 @@ impl WorkspaceConfig {
             EndpointConfig::default()
         };
 
+        let configured_url = ep.normalized_base_url();
         let mut explicit_url_override = false;
         if let Some(url) = cli_base_url.filter(|u| !u.trim().is_empty()) {
             ep.base_url = validate_url(url)?;
@@ -398,6 +468,21 @@ impl WorkspaceConfig {
                     explicit_url_override = true;
                 }
             }
+        }
+
+        if configured_url != ep.normalized_base_url() {
+            ep.headers.clear();
+            ep.anthropic_base_url = None;
+            ep.catalog_file = None;
+            if !matches!(ep.auth, AuthConfig::Auto) {
+                ep.auth = AuthConfig::None;
+            }
+        }
+        ep.validate_headers()?;
+        if let Some(root) = &ep.anthropic_base_url
+            && !root.trim().is_empty()
+        {
+            ep.anthropic_base_url = Some(validate_url(root)?);
         }
 
         if let Some(var) = cli_api_key_env.filter(|v| !v.trim().is_empty()) {
@@ -452,6 +537,7 @@ base_url = "http://127.0.0.1:4000/v1"
 wire_api = "responses"  # current Codex requires Responses
 # If the gateway serves Messages under a separate prefix, set its root here:
 # anthropic_base_url = "http://127.0.0.1:4000/anthropic"
+# headers = { X-Workload = "interactive" }  # nonsecret values only, use auth for keys
 # compat.exclude_models = ["*embed*", "*rerank*"]  # optional model ID globs
 # auth = { mode = "auto" }  # auto checks LLM_GATEWAY_API_KEY, key file, then keyless
 # auth = { mode = "none" }

@@ -340,6 +340,14 @@ pub fn build_env(
             env.insert("DISABLE_PROMPT_CACHING".into(), "1".into());
         }
         env.insert("ANTHROPIC_BASE_URL".into(), ep.effective_anthropic_base_url());
+        if !ep.headers.is_empty() {
+            let lines = ep
+                .headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>();
+            env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), lines.join("\n"));
+        }
         if let Some(k) = api_key {
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), k.to_string());
         }

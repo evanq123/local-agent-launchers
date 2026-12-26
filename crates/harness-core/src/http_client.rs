@@ -70,8 +70,20 @@ pub fn download_agent(timeout_secs: u64) -> Result<ureq::Agent> {
 }
 
 pub fn get_json(url: &str, bearer: Option<&str>, timeout_secs: u64) -> Result<Value> {
+    get_json_with_headers(url, bearer, timeout_secs, &Default::default())
+}
+
+pub(crate) fn get_json_with_headers(
+    url: &str,
+    bearer: Option<&str>,
+    timeout_secs: u64,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<Value> {
     let agent = api_agent(timeout_secs)?;
     let mut req = agent.get(url).set("Accept", "application/json");
+    for (name, value) in headers {
+        req = req.set(name, value);
+    }
     if let Some(token) = bearer {
         req = req.set("Authorization", &format!("Bearer {token}"));
     }

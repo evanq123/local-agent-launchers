@@ -17,6 +17,7 @@ base_url = "http://127.0.0.1:4000/v1"
 wire_api = "responses"  # current Codex requires Responses
 # If the gateway serves Messages under a separate prefix, set its root here:
 # anthropic_base_url = "http://127.0.0.1:4000/anthropic"
+# headers = { X-Workload = "interactive" }  # nonsecret values only, use auth for keys
 # compat.exclude_models = ["*embed*", "*rerank*"]  # optional model ID globs
 # auth = { mode = "auto" }  # checks LLM_GATEWAY_API_KEY, key file, then keyless
 # auth = { mode = "none" }

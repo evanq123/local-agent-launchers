@@ -12,6 +12,7 @@ fn hermes_is_local_by_default_and_gates_cloud_providers_by_policy() {
 
     let m = ModelInfo::synthetic("local-model", &ModelDefaults::default(), &[]);
     let ep = EndpointConfig {
+        headers: [("X-Workload".into(), "interactive".into())].into(),
         name: "local".into(),
         base_url: "http://127.0.0.1:8080/v1".into(),
         ..Default::default()
@@ -41,6 +42,13 @@ fn hermes_is_local_by_default_and_gates_cloud_providers_by_policy() {
     )
     .unwrap();
     assert_eq!(native_selection(&home).as_deref(), Some("local-model"));
+    let config: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(home.join("config.yaml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        config["providers"]["llm"]["extra_headers"]["X-Workload"],
+        "interactive"
+    );
 
     // Opt-in allowlist unlocks openai cleanly without hardcoded lists.
     let cloud = CloudPolicy::resolve(
