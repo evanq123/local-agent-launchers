@@ -1,4 +1,4 @@
-# llm-harnesses
+# Local Agent Launchers (`llm-harnesses`)
 
 Standalone, cross-platform Rust launchers, installers, and config adapters for local-first coding harnesses — decoupled from any specific gateway, model family, or host hardware.
 
@@ -28,7 +28,7 @@ All 9 harnesses run **unmodified upstream releases** (no forks to maintain). Eve
 ```sh
 llm-harnesses self-update --check
 llm-harnesses self-update
-llm-harnesses self-update --version 0.4.0
+llm-harnesses self-update --version 0.4.1
 llm-harnesses self-rollback
 ```
 
@@ -36,7 +36,7 @@ Each standalone wrapper also accepts these commands. `self-update` checks GitHub
 
 An interactive CLI prints a short notice on stderr once per newer stable release, after a command or just before handing off an interactive session. The check runs at most once per day per cache, fails silently offline and skips redirected streams, CI, machine output and ACP. Set `LLM_HARNESSES_NO_UPDATE_CHECK=1` to disable it. Explicit checks always contact GitHub.
 
-**Upgrading from pre-0.3 versions** — Download the matching `llm-harnesses-<target>` archive and `SHA256SUMS` from [GitHub Releases](https://github.com/evanq123/llm-harnesses/releases/latest). Compare its SHA-256 with the entry in the checksum file. Extract to a temporary directory, back up your existing umbrella binary, then place the new one alongside your wrappers and run `llm-harnesses self-update`. For a single standalone installation, bootstrap the matching standalone binary instead. Supported builds cover Linux (glibc) and macOS on x86-64 and ARM64, and Windows on x86-64.
+**Installing from an archive or changing release sources** — Download the matching `llm-harnesses-<target>` archive and `SHA256SUMS` from [GitHub Releases](https://github.com/evanq123/local-agent-launchers/releases/latest). Compare its SHA-256 with the entry in the checksum file. Extract to a temporary directory, back up your existing umbrella binary, then place the new one alongside your wrappers and run `llm-harnesses self-update`. For a single standalone installation, bootstrap the matching standalone binary instead. Supported builds cover Linux (glibc) and macOS on x86-64 and ARM64, and Windows on x86-64.
 
 ## Installing a Single Harness
 
@@ -44,13 +44,13 @@ Install just the harness you want via Cargo (or download a single prebuilt binar
 
 ```bash
 # Install ONLY openclaude:
-cargo install --git https://github.com/evanq123/llm-harnesses openclaude-harness
+cargo install --git https://github.com/evanq123/local-agent-launchers openclaude-harness
 
 # Install ONLY opencodex:
-cargo install --git https://github.com/evanq123/llm-harnesses opencodex-harness
+cargo install --git https://github.com/evanq123/local-agent-launchers opencodex-harness
 
 # Install ONLY opencode (v2):
-cargo install --git https://github.com/evanq123/llm-harnesses opencode-harness
+cargo install --git https://github.com/evanq123/local-agent-launchers opencode-harness
 
 # Or build & install everything from a local checkout:
 make install-bins CLIENT=openclaude   # or CLIENT=all
@@ -318,13 +318,13 @@ Field reference:
 
 ## Orca IDE Integration (Forked Orca Only)
 
-> **Important:** Native Orca Chat integration and external harness model discovery (`openclaude`, `opencodex`, `--orca-models-json`, `ORCA_MODEL_CATALOG_FILE`, `OPENCLAUDE_PLUGINS`) **do not work with official upstream Orca (`stablyai/orca`)**. They require our forked Orca build: **[`evanq123/orca`](https://github.com/evanq123/orca)** (`llm-workspace-fork` branch).
+> **Important:** Native Orca Chat integration and external harness model discovery (`openclaude`, `opencodex`, `--orca-models-json`, `ORCA_MODEL_CATALOG_FILE`, `OPENCLAUDE_PLUGINS`) **do not work with official upstream Orca (`stablyai/orca`)**. They require our forked Orca build: **[`evanq123/orca-extended`](https://github.com/evanq123/orca-extended)** (`fork/stable` branch).
 >
 > All 9 harnesses still work completely standalone in any terminal without Orca.
 
-### How `evanq123/orca` Integrates with `llm-harnesses`
+### How `evanq123/orca-extended` Integrates with `llm-harnesses`
 
-1. **Place harness binaries on `PATH`** (e.g. `~/.local/bin/`, plus `~/.opencode/bin/opencode` for OpenCode 2; `make install-bins` handles both). For Qwen and DeepSeek alongside system CLIs, give the wrappers dedicated names and set **Chat executable** in [Orca Settings → Agents](https://github.com/evanq123/orca/blob/llm-workspace-fork/LOCAL_BUILD.md#separate-qwen-and-deepseek-chat-from-terminal-commands). Leave the terminal Command unchanged.
+1. **Place harness binaries on `PATH`** (e.g. `~/.local/bin/`, plus `~/.opencode/bin/opencode` for OpenCode 2; `make install-bins` handles both). For Qwen and DeepSeek alongside system CLIs, give the wrappers dedicated names and set **Chat executable** in [Orca Settings → Agents](https://github.com/evanq123/orca-extended/blob/fork/stable/LOCAL_BUILD.md#separate-qwen-and-deepseek-chat-from-terminal-commands). Leave the terminal Command unchanged.
 2. **Install the optional ACP adapters** if you use Orca native Chat with OpenClaude or OpenCodex:
    ```bash
    openclaude acp-install   # installs @agentclientprotocol/claude-agent-acp (requires Node >= 22)
@@ -334,7 +334,7 @@ Field reference:
 3. **External harness contracts implemented by these binaries:**
    - **Model picker discovery:** `openclaude`, `opencodex`, `opencode`, `qwencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`, and `vibe-acp` implement `--orca-models-json` (emitting `{"selected", "models"}` in each client's native wire-ID format). Orca can also use the native `omp models --json` command.
    - **Native Chat (ACP):** `openclaude --acp`, `opencodex --acp`, and `vibe-acp` speak Agent Client Protocol JSON-RPC over stdio directly to Orca Chat.
-   - **Environment hooks recognized by `evanq123/orca`:**
+   - **Environment hooks recognized by `evanq123/orca-extended`:**
      - `ORCA_MODEL_CATALOG_FILE` — optional gateway catalog JSON shared with Orca's model picker
      - `OPENCLAUDE_HOME` (default `~/.openclaude`), `OPENCODEX_HOME` (default `~/.opencodex`), `VIBE_HOME` (default `~/.vibe`)
      - `OPENCLAUDE_PLUGINS` — set to `<DATA_DIR>/assets/openclaude/router` (e.g. `~/.local/share/llm-harnesses/assets/openclaude/router`) so OpenClaude Chat sessions load the embedded router plugin

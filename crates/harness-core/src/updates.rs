@@ -13,7 +13,7 @@ use std::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const REPO: &str = "evanq123/llm-harnesses";
+const REPO: &str = "evanq123/local-agent-launchers";
 const BINS: &[&str] = &[
     "llm-harnesses",
     "openclaude",
