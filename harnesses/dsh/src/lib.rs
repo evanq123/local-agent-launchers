@@ -426,7 +426,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.discover(true)?.generation_models();
+    let mut models = ctx.launch_inventory(true)?;
 
     let explicit_clean: Option<String> = ctx.flags.model.as_deref().map(|raw| {
         if raw.starts_with('[')

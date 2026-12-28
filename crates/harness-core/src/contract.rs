@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::auth::resolve_auth;
 use crate::cloud::CloudPolicy;
 use crate::config::{EndpointConfig, WorkspaceConfig};
-use crate::discovery::{discover_catalog, Catalog, ModelInfo};
+use crate::discovery::{discover_catalog, discover_inventory, Catalog, ModelInfo};
 use crate::flags::WrapperFlags;
 use crate::installer::{current_binary, current_receipt, rollback};
 use crate::paths::HarnessPaths;
@@ -34,6 +34,10 @@ pub fn build_orca_picker_payload(
     wire_id: impl Fn(&str) -> String,
     default_if_missing: bool,
 ) -> OrcaPickerPayload {
+    let models: Vec<_> = models
+        .iter()
+        .filter(|m| m.listed() && m.is_available_generation())
+        .collect();
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     let selected_bare = match current {
         Some(c) if ids.contains(&c) => Some(c.to_string()),
@@ -60,6 +64,20 @@ pub fn build_orca_picker_payload(
     }
 }
 
+/// Keep the exact selection's provider definition for this launch only.
+/// Reject known offline and non-generation IDs before any unknown-ID fallback.
+pub fn retain_launch_models(models: &mut Vec<ModelInfo>, requested: Option<&str>) -> Result<()> {
+    if let Some(id) = requested
+        && models.iter().any(|m| m.id == id && !m.is_available_generation())
+    {
+        return Err(Error::msg(format!(
+            "Model '{id}' is unavailable for generation. Choose another model with --pick-model."
+        )));
+    }
+    models.retain(|m| m.is_available_generation() && (m.listed() || Some(m.id.as_str()) == requested));
+    Ok(())
+}
+
 /// Interactive or non-interactive model selection across available generation models.
 pub fn select_model(
     models: &mut Vec<ModelInfo>,
@@ -70,6 +88,7 @@ pub fn select_model(
     defaults: &crate::config::ModelDefaults,
     overrides: &[crate::config::ModelOverrideRule],
 ) -> Result<String> {
+    retain_launch_models(models, explicit.or(saved.filter(|_| !pick)))?;
     if let Some(req) = explicit {
         if models.iter().any(|m| m.id == req) {
             return Ok(req.to_string());
@@ -152,6 +171,24 @@ impl LaunchContext {
         })
     }
 
+    /// For selection only. Pass through select_model or retain_launch_models
+    /// before writing provider settings. Listings always use discover().
+    pub fn launch_inventory(&self, force_refresh: bool) -> Result<Vec<ModelInfo>> {
+        Ok(self.inventory(force_refresh)?.models)
+    }
+
+    fn inventory(&self, force_refresh: bool) -> Result<Catalog> {
+        let auth = resolve_auth(&self.endpoint, &self.paths)?;
+        discover_inventory(
+            &self.endpoint,
+            &auth,
+            &self.config.defaults,
+            &self.config.model_overrides,
+            &self.paths,
+            force_refresh,
+        )
+    }
+
     pub fn discover(&self, force_refresh: bool) -> Result<Catalog> {
         let auth = resolve_auth(&self.endpoint, &self.paths)?;
         discover_catalog(
@@ -186,6 +223,15 @@ pub fn handle_common_subcommand(
         "rollback" => {
             let receipt = rollback(&paths.install_root(harness), harness)?;
             println!("Rolled back {harness} to {}", receipt.version);
+            Ok(Some(0))
+        }
+        // Embedded routers need the current exact route across a refresh.
+        // Never write this launch-specific response into the public catalog.
+        "--router-catalog" if args.len() >= 2 => {
+            let ctx = LaunchContext::load(harness, &[], false, false)?;
+            let mut cat = ctx.inventory(args.get(2).is_some_and(|a| a == "--refresh"))?;
+            cat.models.retain(|m| m.listed() || m.id == args[1]);
+            println!("{}", serde_json::to_string(&cat)?);
             Ok(Some(0))
         }
         "catalog" => {

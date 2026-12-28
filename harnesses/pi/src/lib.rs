@@ -65,6 +65,18 @@ pub fn configure(
     paths: &HarnessPaths,
     sync_bundled_extensions: bool,
 ) -> Result<()> {
+    configure_inner(home, models, endpoint, cloud, paths, sync_bundled_extensions, false)
+}
+
+fn configure_inner(
+    home: &Path,
+    models: &[ModelInfo],
+    endpoint: &EndpointConfig,
+    cloud: &CloudPolicy,
+    paths: &HarnessPaths,
+    sync_bundled_extensions: bool,
+    preserve_default: bool,
+) -> Result<()> {
     ensure_private_dir(home)?;
     if sync_bundled_extensions {
         sync_extensions(home)?;
@@ -192,7 +204,7 @@ pub fn configure(
             .map(|p| p != PI_PROVIDER && cloud.allows(p))
             .unwrap_or(false);
 
-    if !keep_cloud_default && !valid_ids.is_empty() {
+    if !preserve_default && !keep_cloud_default && let Some(default) = models.iter().find(|m| m.listed()) {
         let still_valid = prev_prov.as_deref() == Some(PI_PROVIDER)
             && prev_model
                 .as_deref()
@@ -200,7 +212,7 @@ pub fn configure(
                 .unwrap_or(false);
         if !still_valid {
             s_obj.insert("defaultProvider".into(), json!(PI_PROVIDER));
-            s_obj.insert("defaultModel".into(), json!(valid_ids[0]));
+            s_obj.insert("defaultModel".into(), json!(default.id));
         }
     }
     write_json_pretty(&settings_path, &settings, 0o600)?;
@@ -366,8 +378,16 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             .get(HARNESS_NAME)
             .and_then(|h| h.sync_extensions)
             .unwrap_or(true);
-        let mut models = ctx.discover(true)?.generation_models();
-        configure(&home, &models, &ctx.endpoint, &ctx.cloud, &ctx.paths, sync_ext)?;
+        let mut models = ctx.launch_inventory(true)?;
+        let native = parse_wrapper_flags(&passthrough, true, false)?;
+        let saved = native_selection(&home);
+        let requested = native.model.as_deref().or(saved.as_deref())
+            .map(|id| id.strip_prefix(PI_PROVIDER).and_then(|s| s.strip_prefix('/')).unwrap_or(id));
+        let listing = passthrough.iter().any(|arg| arg == "--list-models");
+        let requested = requested.filter(|_| !ctx.flags.pick_model && !listing);
+        let preserve_default = models.iter().any(|m| !m.listed() && saved.as_ref() == Some(&m.id));
+        harness_core::contract::retain_launch_models(&mut models, requested)?;
+        configure_inner(&home, &models, &ctx.endpoint, &ctx.cloud, &ctx.paths, sync_ext, preserve_default)?;
         if ctx.flags.pick_model {
             let sel = select_model(
                 &mut models,

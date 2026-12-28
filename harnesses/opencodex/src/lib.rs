@@ -85,7 +85,7 @@ pub fn codex_catalog(models: &[ModelInfo]) -> Value {
                 "supported_reasoning_levels": levels,
                 "default_reasoning_level": default_level,
                 "shell_type": "unified_exec",
-                "visibility": "list",
+                "visibility": if m.listed() { "list" } else { "hide" },
                 "supported_in_api": true,
                 "priority": i,
                 "availability_nux": null,
@@ -514,7 +514,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.discover(true)?.generation_models();
+    let mut models = ctx.launch_inventory(true)?;
     let saved = native_selection(&home);
     let selected = select_model(
         &mut models,
@@ -555,7 +555,7 @@ fn launch_acp(args: &[String]) -> Result<i32> {
     let adapter = install_acp(&ctx.paths)?;
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
 
-    let mut models = ctx.discover(false)?.generation_models();
+    let mut models = ctx.launch_inventory(false)?;
     let saved = native_selection(&home);
     let selected = select_model(
         &mut models,

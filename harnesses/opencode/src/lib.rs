@@ -128,6 +128,7 @@ pub fn build_env(
     if cloud.is_local_only() {
         env.insert("OPENCODE_AUTH_CONTENT".into(), "{}".into());
     }
+    env.remove("LLM_PICKED_MODEL");
     env.insert("LLM_GATEWAY_API_KEY".into(), api_key.to_string());
     env.insert("OPENCODE_HARNESS_ENDPOINT_NAME".into(), endpoint.name.clone());
     // The plugin launches a separate catalog command. Keep it on the selected endpoint.
@@ -428,9 +429,21 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     let mut passthrough = ctx.flags.passthrough.clone();
     let mut inline = json!({"share": "disabled", "update": "disable"});
     let mut picked_env: Option<String> = None;
+    let saved = serde_json::from_str::<Value>(&fs::read_to_string(&cfg_file)?)?;
+    let saved_id = saved.get("model").and_then(Value::as_str)
+        .and_then(|m| m.strip_prefix("llm/"))
+        .and_then(|m| m.split('#').next())
+        .filter(|id| !id.is_empty());
 
     if ctx.flags.pick_model || ctx.flags.model.is_some() {
-        let mut models = ctx.discover(true)?.generation_models();
+        let mut models = ctx.launch_inventory(true)?;
+        if !ctx.flags.pick_model && let Some(raw) = ctx.flags.model.as_deref() {
+            let id = raw.strip_prefix("llm/").unwrap_or(raw).split('#').next().unwrap();
+            harness_core::contract::retain_launch_models(&mut models, Some(id))?;
+            if models.iter().any(|m| m.id == id && !m.listed()) {
+                picked_env = Some(id.to_owned());
+            }
+        }
         let choice = if ctx.flags.pick_model {
             let sel = select_model(
                 &mut models,
@@ -485,6 +498,14 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             {
                 passthrough.insert(0, "--standalone".into());
             }
+        }
+    } else if let Some(id) = saved_id
+        && !matches!(passthrough.first().map(String::as_str), Some("models"))
+    {
+        let mut models = ctx.launch_inventory(true)?;
+        harness_core::contract::retain_launch_models(&mut models, Some(id))?;
+        if models.iter().any(|m| m.id == id) {
+            picked_env = Some(id.to_owned());
         }
     }
 

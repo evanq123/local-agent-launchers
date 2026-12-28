@@ -60,8 +60,8 @@ async function loadGateway(context) {
     catalog = JSON.parse(await readFile(context.options.catalogFile, 'utf8'))
   } else {
     const bin = process.env.OPENCODE_HARNESS_BIN || 'opencode'
-    const args = ['catalog']
-    if (!process.env.LLM_PICKED_MODEL) args.push('--refresh')
+    const picked = process.env.LLM_PICKED_MODEL
+    const args = picked ? ['--router-catalog', picked] : ['catalog', '--refresh']
     const {stdout} = await execute(bin, args, {
       env: process.env,
       timeout: 30000,
@@ -76,7 +76,8 @@ async function loadGateway(context) {
     && process.env.OPENCODE_HARNESS_REASONING_TRANSPORT !== 'openai-effort'
 
   const models = (catalog.models || [])
-    .filter(m => m.available !== false && (m.kind || 'generation') === 'generation')
+    .filter(m => m.catalog_visible !== false || m.id === process.env.LLM_PICKED_MODEL)
+    .filter(m => m.stale !== true && m.available !== false && (m.kind || 'generation') === 'generation')
     .map(m => {
       const variants = []
       for (const [effort, option] of Object.entries(m.reasoning?.options || {})) {

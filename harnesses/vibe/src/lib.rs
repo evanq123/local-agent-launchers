@@ -378,7 +378,7 @@ pub fn run_acp(args: &[String]) -> Result<i32> {
     let home = ctx.paths.harness_home(HARNESS_NAME);
     let executable = current_acp_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME)?;
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.discover(true)?.generation_models();
+    let mut models = ctx.launch_inventory(true)?;
     let saved = native_selection(&home);
     let selected = select_model(
         &mut models,
@@ -440,7 +440,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         return exec_replace(&executable, &ctx.flags.passthrough, &env);
     }
 
-    let mut models = ctx.discover(true)?.generation_models();
+    let mut models = ctx.launch_inventory(true)?;
     let saved = native_selection(&home);
     let selected = select_model(
         &mut models,

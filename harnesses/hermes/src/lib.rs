@@ -525,8 +525,13 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             .map(|p| p != HERMES_LOCAL_PROVIDER)
             .unwrap_or(false);
 
-    let mut models = match ctx.discover(true) {
-        Ok(cat) => cat.generation_models(),
+    let mut models = match ctx.launch_inventory(true) {
+        Ok(mut models) => {
+            if is_cloud_launch {
+                harness_core::contract::retain_launch_models(&mut models, None)?;
+            }
+            models
+        }
         Err(_) if is_cloud_launch => Vec::new(),
         Err(err) => return Err(err),
     };

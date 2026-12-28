@@ -56,6 +56,8 @@ fn openclaude_uses_isolated_home_and_generic_profiles_without_hardcoded_models()
         &paths,
     )
     .unwrap();
+    assert_eq!(env["LLM_ENDPOINT"], ep.name);
+    assert_eq!(env["LLM_GATEWAY_URL"], ep.base_url);
     assert_eq!(env["CLAUDE_CONFIG_DIR"], home.display().to_string());
     assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:11434");
     assert_eq!(env["ANTHROPIC_CUSTOM_HEADERS"], "X-Workload: interactive");
@@ -215,4 +217,20 @@ assert.deepEqual(
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn hidden_active_route_is_kept_out_of_native_picker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let mut model = ModelInfo::synthetic("saved", &ModelDefaults::default(), &[]);
+    model.catalog_visible = Some(false);
+    configure(home, &[model], Some("saved"), &EndpointConfig::default()).unwrap();
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap();
+    assert!(settings["modelPicker"]["options"].as_array().unwrap().is_empty());
+    assert_eq!(native_selection(home).as_deref(), Some("saved"));
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join("models.json")).unwrap()).unwrap();
+    assert_eq!(state["models"][0]["catalog_visible"], false);
 }

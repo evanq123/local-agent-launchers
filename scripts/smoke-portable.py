@@ -23,6 +23,8 @@ REQUESTS = []
 
 
 class Gateway(http.server.BaseHTTPRequestHandler):
+    visible = True
+
     def log_message(self, *_):
         pass
 
@@ -38,6 +40,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         REQUESTS.append(self.path)
         if self.path == "/v1/models":
             self.send({"data": [{"id": "another-model"}, {"id": MODEL}]})
+        elif self.path == "/v1/model/info":
+            self.send({"data": [{"model_name": MODEL, "model_info": {"catalog_visible": self.visible}}]})
         else:
             self.send({})
 
@@ -427,7 +431,19 @@ def run(args, root, url, ca):
     assert list((home / "cache/catalogs").glob("*.json"))
     refresh()
     assert MODEL in json.loads(cli("qwen", "--orca-models-json"))["selected"]
+    Gateway.visible = False
+    for _ in range(2):
+        assert MODEL not in cli("llm-harnesses", "catalog", "--refresh")
+        assert MODEL not in cli("qwen", "--orca-models-json")
     acp(agent[:2], env, cwd, session=session, prompt=True)
+    settings = home / "data/homes/qwencode/settings.json"
+    assert json.loads(settings.read_text())["model"]["name"] == MODEL
+    acp(agent, env, cwd, session=session)
+    assert json.loads(settings.read_text())["model"]["name"] == MODEL
+    Gateway.visible = True
+    refresh()
+    assert MODEL in cli("qwen", "--orca-models-json")
+    print("PASS: hidden route refresh, saved ACP session, exact selection and relisting")
     assert "/node" in REQUESTS and "200" in cli("vibe", "--version")
     before = REQUESTS.count("/node")
     try:

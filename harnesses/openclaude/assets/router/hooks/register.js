@@ -147,11 +147,15 @@ function findModel(models, requested) {
     if (match) return match
   }
   const lower = bare.toLowerCase()
-  return models.find(m => m.id.toLowerCase() === lower)
+  return models.find(m => m.catalog_visible !== false && m.id.toLowerCase() === lower)
+}
+
+function usable(m) {
+  return m.available !== false && !m.stale && (m.kind || 'generation') === 'generation'
 }
 
 function route(data, requested) {
-  const available = data.models.filter(m => m.available !== false && m.kind !== 'embedding')
+  const available = data.models.filter(usable)
   const model = findModel(available, requested) || findModel(available, data.selected)
   if (!model) throw new Error('Selected model is offline. Use /router refresh and /router MODEL.')
   return model.id
@@ -164,7 +168,7 @@ async function refreshCatalog($, data, {strict = false} = {}) {
     return {data}
   }
   try {
-    const result = await $.process.run([bin, 'catalog', '--refresh'])
+    const result = await $.process.run([bin, '--router-catalog', data.selected, '--refresh'])
     if (!result || result.exitCode !== 0) {
       if (strict) return {error: 'Endpoint discovery failed; existing selection retained.'}
       return {data}
@@ -222,10 +226,10 @@ export function register(on) {
         const parts = arg.split(/\s+/)
         if (parts.length > 2) return {text: 'Use /router MODEL [EFFORT] or /router effort EFFORT.'}
         const requested = parts[0] === 'effort' ? data.selected : parts[0]
-        let entry = data.models.find(m => m.id === requested && m.available !== false && m.kind !== 'embedding')
+        let entry = data.models.find(m => m.id === requested && usable(m))
         if (!entry) {
           data = (await refreshCatalog($, data)).data
-          entry = data.models.find(m => m.id === requested && m.available !== false && m.kind !== 'embedding')
+          entry = data.models.find(m => m.id === requested && usable(m))
         }
         if (!entry) {
           return {text: 'Model unavailable: ' + requested + '. Use /router refresh to rediscover models.'}
@@ -247,7 +251,7 @@ export function register(on) {
         return {text: 'Model: ' + requested + (effort ? '\nReasoning: ' + effort : '')}
       }
       return {text: 'Model: ' + data.selected + '\n' + data.models
-        .filter(m => m.kind !== 'embedding')
+        .filter(m => m.catalog_visible !== false && m.kind !== 'embedding')
         .map(m => (m.available === false ? 'offline  ' : 'ready    ') + m.id
           + (m.reasoning?.options ? ' · ' + Object.keys(m.reasoning.options).join('/') : '')).join('\n')}
     } catch {

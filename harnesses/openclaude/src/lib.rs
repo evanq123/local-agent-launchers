@@ -208,7 +208,7 @@ pub fn configure(
     }
 
     let mut options = Vec::with_capacity(models.len());
-    for m in models {
+    for m in models.iter().filter(|m| m.listed()) {
         let tiers = m
             .reasoning
             .as_ref()
@@ -339,6 +339,9 @@ pub fn build_env(
         if !ep.compat.prompt_caching {
             env.insert("DISABLE_PROMPT_CACHING".into(), "1".into());
         }
+        // Keep the embedded router's discovery on this launch's endpoint.
+        env.insert("LLM_ENDPOINT".into(), ep.name.clone());
+        env.insert("LLM_GATEWAY_URL".into(), ep.normalized_base_url());
         env.insert("ANTHROPIC_BASE_URL".into(), ep.effective_anthropic_base_url());
         if !ep.headers.is_empty() {
             let lines = ep
@@ -683,7 +686,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.discover(true)?.generation_models();
+    let mut models = ctx.launch_inventory(true)?;
     let saved = native_selection(&home);
     let selected = select_model(
         &mut models,
@@ -733,7 +736,7 @@ fn launch_acp(args: &[String]) -> Result<i32> {
     let adapter = install_acp(&ctx.paths)?;
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
 
-    let mut models = ctx.discover(false)?.generation_models();
+    let mut models = ctx.launch_inventory(false)?;
     let saved = native_selection(&home);
     let selected = select_model(
         &mut models,

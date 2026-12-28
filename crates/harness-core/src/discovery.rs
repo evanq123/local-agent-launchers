@@ -11,7 +11,7 @@ use crate::auth::ResolvedAuth;
 use crate::config::{EndpointConfig, ModelDefaults, ModelOverrideRule};
 use crate::http_client::get_json_with_headers;
 use crate::paths::HarnessPaths;
-use crate::platform::write_json_pretty;
+use crate::platform::{FileLock, write_json_pretty};
 use crate::reasoning::ReasoningProfile;
 use crate::{Error, Result};
 
@@ -31,6 +31,11 @@ pub struct ModelInfo {
     pub name: String,
     #[serde(default = "default_true")]
     pub available: bool,
+    /// A listing preference, independent of whether an exact ID is usable.
+    #[serde(default, deserialize_with = "optional_bool", skip_serializing_if = "Option::is_none")]
+    pub catalog_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     #[serde(default)]
     pub kind: ModelKind,
     #[serde(default = "default_ctx")]
@@ -51,6 +56,10 @@ pub struct ModelInfo {
     pub upstream_id: Option<String>,
 }
 
+fn optional_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -66,7 +75,11 @@ fn default_modalities() -> Vec<String> {
 
 impl ModelInfo {
     pub fn is_available_generation(&self) -> bool {
-        self.available && self.kind == ModelKind::Generation
+        self.available && !self.stale && self.kind == ModelKind::Generation
+    }
+
+    pub fn listed(&self) -> bool {
+        self.catalog_visible != Some(false)
     }
 
     pub fn synthetic(id: &str, defaults: &ModelDefaults, overrides: &[ModelOverrideRule]) -> Self {
@@ -74,6 +87,8 @@ impl ModelInfo {
             id: id.to_string(),
             name: id.to_string(),
             available: true,
+            catalog_visible: None,
+            stale: false,
             kind: ModelKind::Generation,
             context_window: defaults.context_window,
             max_output_tokens: defaults.max_output_tokens,
@@ -109,7 +124,7 @@ impl Catalog {
     pub fn generation_models(&self) -> Vec<ModelInfo> {
         self.models
             .iter()
-            .filter(|m| m.is_available_generation())
+            .filter(|m| m.listed() && m.is_available_generation())
             .cloned()
             .collect()
     }
@@ -170,11 +185,22 @@ fn read_endpoint_cache(
     if !cache_path.is_file() {
         return None;
     }
+    let lookup = private_cache_path(paths, &cache_path);
+    let _lock = FileLock::acquire(&lookup.with_extension("lock")).ok();
     let text = fs::read_to_string(&cache_path).ok()?;
     let mut catalog: Catalog = serde_json::from_str(&text).ok()?;
     if normalize_url_key(&catalog.gateway_url) != normalize_url_key(&endpoint.normalized_base_url())
     {
         return None;
+    }
+    // Only rejoin rows from the same endpoint and the same successful refresh.
+    // The public JSON is also read directly by picker clients.
+    if let Ok(text) = fs::read_to_string(lookup)
+        && let Ok(private) = serde_json::from_str::<Catalog>(&text)
+        && private.updated_at == catalog.updated_at
+        && private.gateway_url == catalog.gateway_url
+    {
+        catalog.models.extend(private.models.into_iter().filter(|m| !m.listed()));
     }
     for m in &mut catalog.models {
         apply_overrides(m, overrides);
@@ -196,6 +222,26 @@ fn endpoint_cache_key(endpoint: &EndpointConfig) -> String {
     format!("{}-{}", endpoint.name, &hex[..12])
 }
 
+fn private_cache_path(paths: &HarnessPaths, public: &std::path::Path) -> std::path::PathBuf {
+    paths.cache_dir.join("model-lookup").join(public.file_name().unwrap())
+}
+
+fn cache_inventory(endpoint: &EndpointConfig, paths: &HarnessPaths, catalog: &Catalog) -> Result<()> {
+    let public = paths.catalog_cache_file(&endpoint_cache_key(endpoint));
+    let lookup = private_cache_path(paths, &public);
+    let _lock = FileLock::acquire(&lookup.with_extension("lock"))?;
+    let (listed, hidden) = catalog.models.iter().cloned().partition(ModelInfo::listed);
+    let mut part = Catalog {
+        updated_at: catalog.updated_at,
+        gateway_url: catalog.gateway_url.clone(),
+        gateway_status: catalog.gateway_status.clone(),
+        models: hidden,
+    };
+    write_json_pretty(&lookup, &part, 0o600)?;
+    part.models = listed;
+    write_json_pretty(&public, &part, 0o600)
+}
+
 pub fn discover_catalog(
     endpoint: &EndpointConfig,
     auth: &ResolvedAuth,
@@ -204,9 +250,46 @@ pub fn discover_catalog(
     paths: &HarnessPaths,
     force_refresh: bool,
 ) -> Result<Catalog> {
+    let mut catalog = discover_inventory(endpoint, auth, defaults, overrides, paths, force_refresh)?;
+    catalog.models.retain(ModelInfo::listed);
+    Ok(catalog)
+}
+
+pub(crate) fn discover_inventory(
+    endpoint: &EndpointConfig,
+    auth: &ResolvedAuth,
+    defaults: &ModelDefaults,
+    overrides: &[ModelOverrideRule],
+    paths: &HarnessPaths,
+    force_refresh: bool,
+) -> Result<Catalog> {
     let url = endpoint.normalized_base_url();
-    let cached = read_matching_catalog_file(endpoint, paths, overrides)
-        .or_else(|| read_endpoint_cache(endpoint, paths, overrides));
+    // The published file can itself be our public projection. In that case
+    // read it only once, together with the matching private lookup.
+    let local = read_endpoint_cache(endpoint, paths, overrides);
+    let own_file = endpoint.catalog_file.as_ref().is_some_and(|path| {
+        paths.resolve_path(path) == paths.catalog_cache_file(&endpoint_cache_key(endpoint))
+    });
+    let mut published = if own_file {
+        None
+    } else {
+        read_matching_catalog_file(endpoint, paths, overrides)
+    };
+    if let (Some(file), Some(cache)) = (&mut published, &local) {
+        for model in &mut file.models {
+            if model.catalog_visible.is_none() {
+                model.catalog_visible = cache.models.iter().find(|m| m.id == model.id)
+                    .and_then(|m| m.catalog_visible);
+            }
+        }
+        // An externally published picker may already omit the hidden routes.
+        for model in cache.models.iter().filter(|m| !m.listed()) {
+            if !file.models.iter().any(|m| m.id == model.id) {
+                file.models.push(model.clone());
+            }
+        }
+    }
+    let cached = published.or(local);
 
     // Keep the cache complete so changing filters also works offline.
     let filtered = |mut catalog: Catalog| {
@@ -256,7 +339,8 @@ pub fn discover_catalog(
             };
             for row in info {
                 if let Some(name) = row.get("model_name").and_then(Value::as_str)
-                    && row.get("model_info").is_some_and(Value::is_object)
+                    && (row.get("model_info").is_some_and(Value::is_object)
+                        || row.get("catalog_visible").is_some_and(Value::is_boolean))
                 {
                     litellm_info.insert(name.to_string(), row.clone());
                 }
@@ -298,8 +382,9 @@ pub fn discover_catalog(
             gateway_status: "ready".to_string(),
             models,
         };
-        let cache_path = paths.catalog_cache_file(&endpoint_cache_key(endpoint));
-        let _ = write_json_pretty(&cache_path, &catalog, 0o600);
+        if let Err(err) = cache_inventory(endpoint, paths, &catalog) {
+            eprintln!("Warning: could not update model cache ({err})");
+        }
         Ok(catalog)
     })();
 
@@ -421,23 +506,27 @@ fn normalize_http_model(
 
     // Listing a registered deployment does not prove that its backend recovered.
     let mut available = None;
-    for source in [Some(item), meta, caps].into_iter().flatten() {
+    let mut catalog_visible = None;
+    for source in [Some(item), item.get("model_info"), info, meta, caps].into_iter().flatten() {
+        if let Some(flag) = source.get("catalog_visible").and_then(Value::as_bool) {
+            catalog_visible = Some(flag && catalog_visible.unwrap_or(true));
+        }
         if source.get("stale").and_then(Value::as_bool) == Some(true)
             || source.get("available").and_then(Value::as_bool) == Some(false)
         {
             available = Some(false);
-            break;
-        }
-        if source.get("available").and_then(Value::as_bool) == Some(true) {
+        } else if available.is_none() && source.get("available").and_then(Value::as_bool) == Some(true) {
             available = Some(true);
         }
     }
-    let available = available.or_else(|| cached.map(|m| m.available)).unwrap_or(true);
+    let available = available.or_else(|| cached.map(|m| m.available && !m.stale)).unwrap_or(true);
 
     ModelInfo {
         id: id.to_string(),
         name,
         available,
+        catalog_visible: catalog_visible.or_else(|| cached.and_then(|m| m.catalog_visible)),
+        stale: false,
         kind,
         context_window: ctx,
         max_output_tokens: max_out,
@@ -496,6 +585,20 @@ pub fn apply_overrides(model: &mut ModelInfo, overrides: &[ModelOverrideRule]) {
 mod availability_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn missing_metadata_preserves_visibility_until_explicit_restoration() {
+        let model = |row: Value, cache: Option<&ModelInfo>| {
+            normalize_http_model("chat", &row, None, cache, None, &ModelDefaults::default())
+        };
+        let hidden = model(json!({"model_info":{"catalog_visible":false}}), None);
+        assert!(hidden.is_available_generation() && !hidden.listed());
+        for row in [json!({}), json!({"catalog_visible":"true"}), json!({"catalog_visible":null})] {
+            assert!(!model(row.clone(), Some(&hidden)).listed());
+            assert!(model(row, None).listed());
+        }
+        assert!(model(json!({"catalog_visible":true}), Some(&hidden)).listed());
+    }
 
     #[test]
     fn registry_is_not_a_health_check() {

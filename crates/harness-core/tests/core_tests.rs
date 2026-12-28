@@ -552,3 +552,90 @@ fn reject_reserved_duplicate_or_interpreted_headers_without_echoing_values() {
         assert!(!err.to_string().contains("private"));
     }
 }
+
+#[test]
+fn hidden_routes_survive_refresh_for_exact_launch_only() {
+    use harness_core::contract::{LaunchContext, select_model};
+    let mut fixture = FixtureConfig::openai("visible", None);
+    fixture.models_payload = Some(json!({"data": [
+        {"id":"alias","catalog_visible":true},
+        {"id":"direct","catalog_visible":false},
+        {"id":"visible","catalog_visible":"false"},
+        {"id":"offline","catalog_visible":false,"available":false},
+        {"id":"vector","kind":"embedding"}
+    ]}));
+    fixture.metadata.insert("/v1/model/info".into(), json!({"data":[
+        {"model_name":"alias","model_info":{"catalog_visible":false,"max_input_tokens":98432}},
+        {"model_name":"direct","model_info":{"catalog_visible":true}}
+    ]}));
+    let server = FixtureServer::start(fixture).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let config = WorkspaceConfig::default();
+    let mut ctx = LaunchContext {
+        paths: HarnessPaths::from_root(tmp.path()),
+        endpoint: EndpointConfig {
+            base_url: server.base_url(),
+            auth: AuthConfig::None,
+            ..Default::default()
+        },
+        cloud: config.resolve_cloud_policy("fixture", &[]),
+        config,
+        flags: Default::default(),
+    };
+    let public = ctx.discover(true).unwrap();
+    assert_eq!(public.models.len(), 2);
+    assert_eq!(public.generation_models()[0].id, "visible");
+    let shared = fs::read_dir(ctx.paths.cache_dir.join("catalogs"))
+        .unwrap().next().unwrap().unwrap().path();
+    ctx.endpoint.catalog_file = Some(shared.display().to_string());
+    for refresh in [true, false] {
+        let json = fs::read_to_string(&shared).unwrap();
+        assert!(!json.contains("alias") && !json.contains("direct"));
+        let all = ctx.launch_inventory(refresh).unwrap();
+        let picker = build_orca_picker_payload(&all, Some("alias"), str::to_string, true);
+        assert_eq!(picker.selected, "visible");
+        assert_eq!(picker.models.len(), 1);
+        for (saved, explicit) in [(Some("alias"), None), (None, Some("alias"))] {
+            let mut models = all.clone();
+            let id = select_model(&mut models, saved, explicit, false, false, &ctx.config.defaults, &[]).unwrap();
+            assert_eq!(id, "alias");
+            assert_eq!(models.len(), 2);
+            assert_eq!(models.iter().find(|m| m.id == id).unwrap().context_window, 98432);
+        }
+        for blocked in ["offline", "vector"] {
+            assert!(select_model(&mut all.clone(), None, Some(blocked), false, true, &ctx.config.defaults, &[]).is_err());
+        }
+        assert!(select_model(&mut all.clone(), Some("offline"), None, false, false, &ctx.config.defaults, &[]).is_err());
+        let mut hidden: Vec<_> = all.into_iter().filter(|m| !m.listed()).collect();
+        assert!(select_model(&mut hidden, Some("alias"), None, true, false, &ctx.config.defaults, &[]).is_err());
+    }
+    drop(server);
+    assert_eq!(ctx.discover(true).unwrap().models.len(), 2);
+    assert_eq!(ctx.launch_inventory(false).unwrap().len(), 5);
+    ctx.endpoint.headers.insert("X-Scope".into(), "other".into());
+    assert!(!ctx.launch_inventory(false).unwrap().iter().any(|m| m.id == "alias"));
+}
+
+#[test]
+fn published_visibility_and_staleness_are_independent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let file = tmp.path().join("published.json");
+    let payload = json!({"models": [
+        {"id":"hidden","catalog_visible":false},
+        {"id":"default"},
+        {"id":"legacy","catalog_visible":0},
+        {"id":"stale","stale":true,"catalog_visible":true}
+    ]}).to_string();
+    fs::write(&file, &payload).unwrap();
+    let ep = EndpointConfig {
+        catalog_file: Some(file.display().to_string()),
+        auth: AuthConfig::None,
+        ..Default::default()
+    };
+    let auth = resolve_auth(&ep, &paths).unwrap();
+    let cat = discover_catalog(&ep, &auth, &ModelDefaults::default(), &[], &paths, false).unwrap();
+    assert_eq!(cat.models.len(), 3);
+    assert_eq!(cat.generation_models().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["default", "legacy"]);
+    assert_eq!(fs::read_to_string(file).unwrap(), payload);
+}

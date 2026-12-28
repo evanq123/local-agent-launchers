@@ -32,7 +32,7 @@ All 9 harnesses run **unmodified upstream releases** (no forks to maintain). Eve
 ```sh
 llm-harnesses self-update --check
 llm-harnesses self-update
-llm-harnesses self-update --version 0.5.0
+llm-harnesses self-update --version 0.5.1
 llm-harnesses self-rollback
 ```
 
@@ -260,6 +260,10 @@ You **do not need** a `catalog.json` file — by default every harness discovers
 
 However, standard OpenAI `/v1/models` payloads rarely include context windows, output caps, multimodal capabilities, or model-specific reasoning options. If you run a gateway or script that aggregates multiple inference backends (or want instant offline model discovery without hitting `/v1/models` on every picker open), you can publish a `catalog.json` file and point `catalog_file` (in `config.toml`) or `LLM_CATALOG_FILE` / `ORCA_MODEL_CATALOG_FILE` at it.
 
+Starting with 0.5.1, an optional boolean `catalog_visible` on a model row, its `model_info` metadata or a published catalog entry controls listing. A fresh `false` hides the ID from the public catalog, wrapper pickers and automatic choices. An exact saved ID or `--model` can still select an available generation model. A launcher may register that active route in the upstream client's own provider settings. Visibility is independent of access control.
+
+New IDs default to visible. Conflicting live flags favor `false`. Missing or malformed flags retain the last known preference for that endpoint until a fresh boolean changes it. A successful discovery replaces the inventory, dropping removed IDs. The shared cache contains listed rows only. A private lookup scoped to the endpoint URL and headers preserves hidden metadata for exact matches. Neither stale nor unavailable models can be selected using `--allow-unknown-model`.
+
 > **URL scoping:** A `catalog.json` file is only used when its `gateway_url` matches the active endpoint's `base_url`. If you point a harness at a different `--base-url` or `--endpoint`, the mismatched catalog file is automatically ignored and live `/v1/models` discovery runs instead.
 
 Example `catalog.json`:
@@ -274,6 +278,7 @@ Example `catalog.json`:
       "id": "qwen3-coder-32b",
       "name": "Qwen3 Coder 32B",
       "available": true,
+      "catalog_visible": true,
       "kind": "generation",
       "context_window": 262144,
       "max_output_tokens": 32768,

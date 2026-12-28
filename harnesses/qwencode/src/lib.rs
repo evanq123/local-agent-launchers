@@ -330,22 +330,31 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let force_refresh = !ctx.flags.passthrough.iter().any(|a| a == "--list-models");
-    let mut models = ctx.discover(force_refresh)?.generation_models();
+    let mut models = if force_refresh {
+        ctx.launch_inventory(true)?
+    } else {
+        ctx.discover(false)?.generation_models()
+    };
     let explicit_clean = ctx
         .flags
         .model
         .as_deref()
         .map(|m| m.strip_suffix("(openai)").unwrap_or(m));
     let saved = native_selection(&home);
-    let selected = select_model(
-        &mut models,
-        saved.as_deref(),
-        explicit_clean,
-        ctx.flags.pick_model,
-        ctx.flags.allow_unknown_model,
-        &ctx.config.defaults,
-        &ctx.config.model_overrides,
-    )?;
+    let selected = if force_refresh {
+        select_model(
+            &mut models,
+            saved.as_deref(),
+            explicit_clean,
+            ctx.flags.pick_model,
+            ctx.flags.allow_unknown_model,
+            &ctx.config.defaults,
+            &ctx.config.model_overrides,
+        )?
+    } else {
+        // Listing should never replace the user's saved route.
+        String::new()
+    };
 
     let chosen = models.iter().find(|m| m.id == selected);
     let resolved_eff = resolve_effort(
@@ -357,7 +366,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     configure(
         &home,
         &models,
-        Some(&selected),
+        force_refresh.then_some(selected.as_str()),
         resolved_eff.as_deref(),
         &ctx.endpoint,
         &ctx.cloud,
@@ -374,7 +383,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     )?;
 
     let mut final_args = Vec::new();
-    if explicit_clean.is_some() || ctx.flags.pick_model {
+    if force_refresh && (explicit_clean.is_some() || ctx.flags.pick_model) {
         final_args.push("--model".into());
         final_args.push(selected);
     }

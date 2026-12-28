@@ -195,7 +195,7 @@ pub fn configure(
                 .unwrap_or(false)
         });
     }
-    if let Some(m) = chosen_model {
+    if let Some(m) = chosen_model.filter(|_| selected.is_some() || saved.is_none()) {
         roles.insert("default".into(), json!(model_selector(m)));
     }
 
@@ -431,7 +431,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         return exec_replace(&executable, &ctx.flags.passthrough, &env);
     }
 
-    let mut models = ctx.discover(true)?.generation_models();
+    let mut models = ctx.launch_inventory(true)?;
     let explicit_bare = ctx.flags.model.as_deref().map(strip_provider);
     let saved = native_selection(&home);
     let selected = select_model(
