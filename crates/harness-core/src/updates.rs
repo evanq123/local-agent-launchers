@@ -424,6 +424,26 @@ fn verify(path: &Path, size: u64, digest: &str) -> Result<()> {
     }
     Ok(())
 }
+// Use the verified incoming umbrella binary so the new release supplies the
+// browser pins. Never bootstrap an unrequested browser during a wrapper update.
+fn refresh_browser(paths: &HarnessPaths, stage: &Path, p: Platform, ver: &str) -> Result<()> {
+    if version(ver)? < [0, 5, 0]
+        || !paths.playwright_home()?.join(".local/share/agent-playwright/managed.json").is_file()
+    {
+        return Ok(());
+    }
+    let status = std::process::Command::new(stage.join(p.exe_name("llm-harnesses")))
+        .args(["update", "playwright"])
+        .env("LLM_HARNESSES_NO_UPDATE_CHECK", "1")
+        .status()?;
+    if !status.success() {
+        return Err(Error::msg(
+            "Wrappers updated, but Playwright refresh failed. Retry with llm-harnesses update playwright.",
+        ));
+    }
+    Ok(())
+}
+
 fn command(args: &[String]) -> Result<i32> {
     let p = Platform::current()?;
     if args[0] == "--wrapper-version" {
@@ -482,6 +502,7 @@ fn command(args: &[String]) -> Result<i32> {
     extract(&file, stage.path(), p, ver)?;
     apply(dir, p, stage.path(), &state)?;
     fs::remove_file(file)?;
+    refresh_browser(&HarnessPaths::resolve(), stage.path(), p, ver)?;
     Ok(0)
 }
 pub(crate) fn run(f: impl FnOnce() -> Result<i32>) -> Result<i32> {
@@ -502,6 +523,20 @@ pub(crate) fn run(f: impl FnOnce() -> Result<i32>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wrapper_updates_leave_absent_browsers_and_old_releases_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = HarnessPaths::from_root(dir.path());
+        let p = Platform::current().unwrap();
+        refresh_browser(&paths, dir.path(), p, "0.5.0").unwrap();
+        let state = paths.playwright_home().unwrap().join(".local/share/agent-playwright");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("managed.json"), "{}").unwrap();
+        refresh_browser(&paths, dir.path(), p, "0.4.1").unwrap();
+        // A managed install must try to run the incoming launcher, absent in this fixture.
+        assert!(refresh_browser(&paths, dir.path(), p, "0.5.0").is_err());
+    }
+
     #[test]
     fn checks_once_per_day_and_notices_once_per_release() {
         let mut n = Notice::default();

@@ -1,0 +1,16 @@
+{
+  "node": "24.24.0",
+  "chrome": "160.0.8195.19",
+  "ffmpeg": "1013",
+  "sha256": {
+    "ffmpeg-linux.zip": "ee986434d158f74fb5d9c5ff1092026ceedb63f324fe90b5be89460926b7b679",
+    "ffmpeg-mac-arm64.zip": "63e48ce8d4a6d9d496383e5ac557b26466e719fa29126bbbd5f5f7016ac9229c",
+    "ffmpeg-win64.zip": "0c4ee6c694e9bffea27128ab543ae573466c5245d7d16c054e40115d7d743874",
+    "linux64.zip": "0809928b7d89fff5fbb0f135afd93b950be8d4260631eda83f9ab7bda23e5e2b",
+    "mac-arm64.zip": "b3d3f679305164de15141ae6d47ee77684aeaf27df18385e0e511601e38ca3da",
+    "node-v24.24.0-darwin-arm64.tar.gz": "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+    "node-v24.24.0-linux-x64.tar.gz": "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+    "node-v24.24.0-win-x64.zip": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+    "win64.zip": "4dec27f774b4f0dd935c81fcddd480ec8bba5f80acc3d57331164966d7dd9e25"
+  }
+}

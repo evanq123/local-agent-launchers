@@ -78,6 +78,16 @@ impl HarnessPaths {
         }
     }
 
+    /// The shared browser must never escape a portable harness home.
+    pub fn playwright_home(&self) -> crate::Result<PathBuf> {
+        if self.isolated_homes {
+            Ok(std::path::absolute(self.harness_home("playwright"))?)
+        } else {
+            std::env::home_dir().filter(|p| p.is_absolute())
+                .ok_or_else(|| crate::Error::msg("No user home for Playwright"))
+        }
+    }
+
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }

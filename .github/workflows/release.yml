@@ -47,6 +47,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Exercise the Windows browser installer and updater
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LLM_HARNESS_HOME: ${{ runner.temp }}\browser check
+          LLM_HARNESSES_NO_UPDATE_CHECK: "1"
+        run: |
+          $launcher = Resolve-Path "target/${{ matrix.target }}/release/llm-harnesses.exe"
+          foreach ($verb in @('install', 'update')) {
+            & $launcher $verb playwright
+            if ($LASTEXITCODE -ne 0) { throw "Playwright $verb failed" }
+          }
+          foreach ($client in @('openclaude', 'opencodex')) {
+            if (!(Test-Path "$env:LLM_HARNESS_HOME/data/homes/$client/skills/playwright-cli/SKILL.md")) {
+              throw "Missing $client skill"
+            }
+          }
       - name: Verify wrapper versions and package binaries
         run: python scripts/package-release.py ${{ matrix.target }} target/${{ matrix.target }}/release
       - uses: actions/upload-artifact@v4
@@ -76,5 +93,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/*
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-from-tag dist/*
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

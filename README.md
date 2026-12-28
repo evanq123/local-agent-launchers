@@ -4,6 +4,10 @@ Standalone, cross-platform Rust launchers, installers, and config adapters for l
 
 Use your own gateway or inference server on **Linux, macOS, and Windows**. Choose a harness that matches the [APIs your endpoint serves](#gateway-compatibility).
 
+For browser automation, see the optional [Playwright CLI skill and MCP server](tools/playwright/README.md). Run `llm-harnesses install playwright` for a private runtime and headless browser on Linux x64 (glibc), Apple silicon or Windows x64.
+
+The umbrella commands `install all` and `update all` include Playwright on supported systems. Append `--skip-playwright` to omit it. Single-harness installs stay independent. Use `llm-harnesses update playwright` to apply the browser versions pinned by your current launcher. Starting with 0.5.0, `self-update` also refreshes an existing managed Playwright installation from the incoming release. When upgrading from an older launcher, run `llm-harnesses install playwright` once after updating the wrappers.
+
 ## Supported Harnesses
 
 Each crate in [`harnesses/`](harnesses/) builds into its own **standalone native binary** — install only the harness(es) you want, or all of them:
@@ -28,7 +32,7 @@ All 9 harnesses run **unmodified upstream releases** (no forks to maintain). Eve
 ```sh
 llm-harnesses self-update --check
 llm-harnesses self-update
-llm-harnesses self-update --version 0.4.1
+llm-harnesses self-update --version 0.5.0
 llm-harnesses self-rollback
 ```
 

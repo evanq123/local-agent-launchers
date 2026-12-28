@@ -1,5 +1,6 @@
 //! Optional umbrella CLI (`llm-harnesses`) dispatching to all 9 standalone harness crates.
 
+mod playwright;
 use harness_core::config::WorkspaceConfig;
 use harness_core::contract::LaunchContext;
 use harness_core::installer::{current_binary, current_receipt};
@@ -47,10 +48,10 @@ fn print_help() {
          \tllm-harnesses config init [--force]\n\
          \tllm-harnesses config show\n\
          \tllm-harnesses catalog [--refresh] [--endpoint NAME] [--base-url URL]\n\
-         \tllm-harnesses install <all|HARNESS>\n\
+         \tllm-harnesses install <all|HARNESS|playwright> [--skip-playwright]\n\
          \tllm-harnesses self-update [--check | --version VERSION]\n\
          \tllm-harnesses self-rollback\n\
-         \tllm-harnesses update <all|HARNESS>\n\
+         \tllm-harnesses update <all|HARNESS|playwright> [--skip-playwright]\n\
          \tllm-harnesses rollback <HARNESS>\n\
          \tllm-harnesses launch <HARNESS> [ARGS...]\n\
          \n\
@@ -137,11 +138,18 @@ fn main_inner(args: &[String]) -> Result<i32> {
                 .filter(|s| *s != "--client")
                 .or_else(|| args.get(2).map(|s| s.as_str()))
                 .unwrap_or("all");
+            if target == "playwright" {
+                return playwright::install(&paths, false);
+            }
             if target == "all" {
                 for h in ALL_HARNESSES {
                     dispatch_harness(h, &["install".into()])?;
                 }
-                Ok(0)
+                if args.iter().any(|s| s == "--skip-playwright") {
+                    Ok(0)
+                } else {
+                    playwright::install(&paths, true)
+                }
             } else {
                 dispatch_harness(target, &["install".into()])
             }
