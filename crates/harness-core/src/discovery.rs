@@ -29,6 +29,10 @@ pub struct ModelInfo {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
     #[serde(default = "default_true")]
     pub available: bool,
     /// A listing preference, independent of whether an exact ID is usable.
@@ -85,6 +89,14 @@ fn default_modalities() -> Vec<String> {
 }
 
 impl ModelInfo {
+    pub fn display_name(&self) -> &str {
+        match self.name.trim() {
+            "" => &self.id,
+            name if name.chars().any(char::is_control) => &self.id,
+            name => name,
+        }
+    }
+
     pub fn is_available_generation(&self) -> bool {
         self.available && !self.stale && self.kind == ModelKind::Generation
     }
@@ -97,6 +109,8 @@ impl ModelInfo {
         let mut model = Self {
             id: id.to_string(),
             name: id.to_string(),
+            engine: None,
+            quant: None,
             available: true,
             catalog_visible: None,
             stale: false,
@@ -591,6 +605,15 @@ fn normalize_http_model(
         })
         .or_else(|| cached.and_then(|c| c.auto_compact_threshold));
 
+    let detail = |key| {
+        [meta, item.get("model_info"), Some(item), caps]
+            .into_iter()
+            .flatten()
+            .filter_map(|source| source.get(key).and_then(Value::as_str))
+            .map(str::trim)
+            .find(|s| !s.is_empty() && s.len() <= 180 && !s.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
     let name = meta
         .and_then(|m| m.get("display_name"))
         .and_then(|v| v.as_str())
@@ -625,6 +648,8 @@ fn normalize_http_model(
     ModelInfo {
         id: id.to_string(),
         name,
+        engine: detail("engine"),
+        quant: detail("quant").or_else(|| detail("quantization")),
         available,
         catalog_visible: catalog_visible.or_else(|| cached.and_then(|m| m.catalog_visible)),
         stale: false,

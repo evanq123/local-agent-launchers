@@ -344,12 +344,21 @@ fn sample_config_parses_cleanly_and_orca_picker_accepts_arbitrary_ids() {
     assert_eq!(cfg.cloud.mode, CloudMode::None);
     assert!(cfg.endpoints.contains_key("ollama"));
 
-    let models = vec![
+    let mut models = vec![
         ModelInfo::synthetic("qwen3:32b", &ModelDefaults::default(), &[]),
         ModelInfo::synthetic("Qwen/Qwen3-Coder", &ModelDefaults::default(), &[]),
     ];
+    models[0].name = "Example 32B · East · vLLM · BF16".into();
+    models[0].engine = Some("vllm".into());
+    models[0].quant = Some("bf16".into());
+    models[1].name.clear();
     let payload = build_orca_picker_payload(&models, Some("qwen3:32b"), |id| format!("llm/{id}"), true);
     assert_eq!(payload.selected, "llm/qwen3:32b");
+    assert_eq!(payload.models[0].id, payload.selected);
+    assert_eq!(payload.models[0].name, models[0].name);
+    assert_eq!(payload.models[0].engine.as_deref(), Some("vllm"));
+    assert_eq!(payload.models[0].quant.as_deref(), Some("bf16"));
+    assert_eq!(payload.models[1].name, "Qwen/Qwen3-Coder");
     assert_eq!(payload.models.len(), 2);
 }
 

@@ -79,7 +79,7 @@ pub fn codex_catalog(models: &[ModelInfo]) -> Value {
                 .collect();
             let mut row = json!({
                 "slug": m.id,
-                "display_name": m.id,
+                "display_name": m.display_name(),
                 "description": m.name,
                 "supported_reasoning_levels": levels,
                 "default_reasoning_level": default_level,

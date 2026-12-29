@@ -245,7 +245,7 @@ pub fn configure(
         };
         options.push(json!({
             "model": m.id,
-            "label": m.id,
+            "label": m.display_name(),
             "description": format!("{} tokens · {}", m.context_window, desc_reasoning),
             "behavesAs": profile,
         }));

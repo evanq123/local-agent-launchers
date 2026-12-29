@@ -18,6 +18,10 @@ use crate::{Error, Result};
 pub struct OrcaPickerModel {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
     pub context_window: u64,
     pub reasoning: serde_json::Value,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -69,7 +73,9 @@ fn picker_payload(
         .iter()
         .map(|m| OrcaPickerModel {
             id: wire_id(&m.id),
-            name: m.id.clone(),
+            name: m.display_name().to_owned(),
+            engine: m.engine.clone(),
+            quant: m.quant.clone(),
             context_window: m.context_window,
             fast_mode: supports_fast && m.fast_mode,
             reasoning: m

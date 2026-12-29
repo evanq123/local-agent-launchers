@@ -214,7 +214,7 @@ pub fn configure(
         };
         let mut entry = json!({
             "id": m.id,
-            "name": m.id,
+            "name": m.display_name(),
             "baseUrl": base,
             "envKey": "LLM_GATEWAY_API_KEY",
             "wireApi": "chat-completions",

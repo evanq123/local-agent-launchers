@@ -114,7 +114,7 @@ fn configure_inner(
             .unwrap_or(false);
         let mut entry = json!({
             "id": m.id,
-            "name": m.id,
+            "name": m.display_name(),
             "contextWindow": m.context_window,
             "maxTokens": m.max_output_tokens,
             "reasoning": has_reasoning,

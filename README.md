@@ -410,6 +410,7 @@ Field reference:
    ```
    Mistral Vibe ships its own `vibe-acp` binary automatically when you run `vibe install`.
 3. **External harness contracts implemented by these binaries:**
+   - **Display names:** The shared picker uses the endpoint's human-readable name and optional engine and precision metadata. An empty or invalid name falls back to the route ID. Treat labels as display text and keep the exact provider-specific ID for selection and resume.
    - **Model picker discovery:** `openclaude`, `opencodex`, `opencode`, `qwencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`, and `vibe-acp` implement `--orca-models-json` (emitting `{"selected", "models"}` in each client's native wire-ID format). Orca can also use the native `omp models --json` command.
    - **Native Chat (ACP):** `openclaude --acp`, `opencodex --acp`, and `vibe-acp` speak Agent Client Protocol JSON-RPC over stdio directly to Orca Chat.
    - **Environment hooks recognized by `evanq123/orca-extended`:**

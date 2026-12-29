@@ -106,7 +106,7 @@ async function loadGateway(context) {
         id: m.id,
         modelID: m.id,
         providerID: 'llm',
-        name: m.id,
+        name: typeof m.name === 'string' && !/[\x00-\x1f\x7f-\x9f]/u.test(m.name) && m.name.trim() || m.id,
         capabilities: {
           tools: true,
           input: modalities.length ? modalities : ['text'],
