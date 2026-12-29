@@ -51,8 +51,8 @@ pub fn native_selection(home: &Path) -> Option<String> {
 }
 
 pub fn codex_catalog(models: &[ModelInfo]) -> Value {
-    let rows: Vec<Value> = models
-        .iter()
+    let rows: Vec<Value> = harness_core::order::display_order(models)
+        .into_iter()
         .enumerate()
         .map(|(i, m)| {
             let levels: Vec<Value> = m

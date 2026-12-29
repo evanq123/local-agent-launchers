@@ -410,8 +410,11 @@ Field reference:
    ```
    Mistral Vibe ships its own `vibe-acp` binary automatically when you run `vibe install`.
 3. **External harness contracts implemented by these binaries:**
+   - **Picker order** follows model family A–Z, then variant (including engine and precision), then host. Numbers sort naturally. The exact route ID breaks ties. Listing order does not change the saved selection or endpoint fallback. Native clients may apply their own ordering.
    - **Display names:** The shared picker uses the endpoint's human-readable name and optional engine and precision metadata. An empty or invalid name falls back to the route ID. Treat labels as display text and keep the exact provider-specific ID for selection and resume.
-   - **Model picker discovery:** `openclaude`, `opencodex`, `opencode`, `qwencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`, and `vibe-acp` implement `--orca-models-json` (emitting `{"selected", "models"}` in each client's native wire-ID format). Orca can also use the native `omp models --json` command.
+   - **Model picker discovery:** `openclaude`, `opencodex`, `opencode`, `opencode2`, `qwencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`, and `vibe-acp` implement `--orca-models-json` (emitting `{"selected", "models"}` in each client's native wire-ID format). Orca can also use the native `omp models --json` command.
+   - **Terminal model and effort flags.** The `dsh`, `opencode` and `opencode2` wrappers include the optional top-level field `"capabilities":{"terminal_launch":{"model":true,"effort":true}}` in their picker JSON. Keep DSH model IDs intact, including JSON tuples such as `["llm","example"]`. OpenCode 2 requires a model with `--effort` (standalone users can also choose one with `--pick-model`).
+   - To enable these overrides for Orca’s `dsh` and `opencode2` agents, set the execution host’s **Command** to the corresponding wrapper and include those agents in `ORCA_EXTERNAL_CATALOG_AGENTS`. Orca checks each requested flag against that terminal executable. A dedicated **Chat executable** grants no terminal capabilities. Stock commands and earlier wrappers still work without terminal overrides.
    - **Native Chat (ACP):** `openclaude --acp`, `opencodex --acp`, and `vibe-acp` speak Agent Client Protocol JSON-RPC over stdio directly to Orca Chat.
    - **Environment hooks recognized by `evanq123/orca-extended`:**
      - `ORCA_MODEL_CATALOG_FILE` — optional gateway catalog JSON shared with Orca's model picker

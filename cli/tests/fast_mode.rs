@@ -80,7 +80,37 @@ fn only_supported_pickers_emit_an_explicit_boolean_opt_in() {
             }
         }
         assert!(payload.get("fast_mode").is_none());
+        assert!(payload.get("capabilities").is_none());
     }
+    assert!(server.all_requests().is_empty());
+}
+
+#[test]
+fn terminal_wrappers_advertise_flags_without_rewriting_native_model_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = fixture(tmp.path());
+    for (harness, id) in [
+        ("dsh", r#"["llm","normal"]"#),
+        ("opencode", "llm/normal"),
+        ("opencode2", "llm/normal"),
+    ] {
+        let out = successful(run(tmp.path(), harness, &["--orca-models-json"]));
+        let payload: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            payload["capabilities"],
+            json!({"terminal_launch": {"model":true, "effort":true}})
+        );
+        assert!(
+            payload["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id)
+        );
+    }
+    let out = run(tmp.path(), "opencode", &["--effort", "high"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--effort requires --model"));
     assert!(server.all_requests().is_empty());
 }
 
@@ -175,8 +205,11 @@ fn terminal_overrides_are_per_launch_and_preserve_explicit_effort() {
             );
             let catalog: Value =
                 serde_json::from_slice(&fs::read(home.join("models.json")).unwrap()).unwrap();
-            assert_eq!(catalog["models"][1]["service_tiers"][0]["id"], "priority");
-            assert!(catalog["models"][0].get("service_tiers").is_none());
+            let models = catalog["models"].as_array().unwrap();
+            let quick = models.iter().find(|m| m["slug"] == "quick").unwrap();
+            assert_eq!(quick["service_tiers"][0]["id"], "priority");
+            assert!(models.iter().any(|m| m["slug"] == "normal"));
+            assert!(models.iter().filter(|m| m["slug"] != "quick").all(|m| m.get("service_tiers").is_none()));
             "-c\nservice_tier=\"fast\"\n"
         };
         assert!(out.contains(speed), "{out}");

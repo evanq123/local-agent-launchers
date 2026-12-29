@@ -32,6 +32,32 @@ pub struct OrcaPickerModel {
 pub struct OrcaPickerPayload {
     pub selected: String,
     pub models: Vec<OrcaPickerModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<OrcaCapabilities>,
+}
+
+#[derive(Debug, Serialize)]
+struct OrcaCapabilities {
+    terminal_launch: TerminalLaunch,
+}
+
+#[derive(Debug, Serialize)]
+struct TerminalLaunch {
+    model: bool,
+    effort: bool,
+}
+
+impl OrcaPickerPayload {
+    /// Only wrappers that consume both flags on their interactive entry point opt in.
+    pub fn with_terminal_launch(mut self) -> Self {
+        self.capabilities = Some(OrcaCapabilities {
+            terminal_launch: TerminalLaunch {
+                model: true,
+                effort: true,
+            },
+        });
+        self
+    }
 }
 
 pub fn build_orca_picker_payload(
@@ -58,10 +84,11 @@ fn picker_payload(
     default_if_missing: bool,
     supports_fast: bool,
 ) -> OrcaPickerPayload {
-    let models: Vec<_> = models
+    let mut models: Vec<_> = models
         .iter()
         .filter(|m| m.listed() && m.is_available_generation())
         .collect();
+    crate::order::sort_for_display(&mut models);
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     let selected_bare = match current {
         Some(c) if ids.contains(&c) => Some(c.to_string()),
@@ -88,6 +115,7 @@ fn picker_payload(
     OrcaPickerPayload {
         selected,
         models: rows,
+        capabilities: None,
     }
 }
 
@@ -143,10 +171,14 @@ pub fn select_model(
         ids.sort_unstable();
         return Ok(ids[0].to_string());
     }
-    let mut ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
-    ids.sort();
-    for (idx, id) in ids.iter().enumerate() {
-        eprintln!("{:2}. {}", idx + 1, id);
+    let choices = crate::order::display_order(models);
+    for (idx, model) in choices.iter().enumerate() {
+        let name = model.display_name();
+        if name == model.id {
+            eprintln!("{:2}. {}", idx + 1, name);
+        } else {
+            eprintln!("{:2}. {} [{}]", idx + 1, name, model.id);
+        }
     }
     eprint!("Model number: ");
     let _ = io::stderr().flush();
@@ -156,10 +188,10 @@ pub fn select_model(
         .trim()
         .parse()
         .map_err(|_| Error::msg("Invalid model selection"))?;
-    if chosen == 0 || chosen > ids.len() {
+    if chosen == 0 || chosen > choices.len() {
         return Err(Error::msg("Invalid model selection"));
     }
-    Ok(ids[chosen - 1].clone())
+    Ok(choices[chosen - 1].id.clone())
 }
 
 /// Resolved runtime context for a harness invocation.
@@ -336,13 +368,15 @@ pub fn handle_common_subcommand(
             let refresh = selected.is_none() || options.iter().any(|a| a == "--refresh");
             let mut cat = ctx.launch_catalog(refresh, selected)?;
             cat.models.retain(|m| m.listed() || Some(m.id.as_str()) == selected);
+            crate::order::sort_for_display(&mut cat.models);
             println!("{}", serde_json::to_string(&cat)?);
             Ok(Some(0))
         }
         "catalog" => {
             let refresh = args.iter().any(|a| a == "--refresh");
             let ctx = LaunchContext::load(harness, &args[1..], false, false)?;
-            let cat = ctx.discover(refresh)?;
+            let mut cat = ctx.discover(refresh)?;
+            crate::order::sort_for_display(&mut cat.models);
             println!("{}", serde_json::to_string_pretty(&cat)?);
             Ok(Some(0))
         }

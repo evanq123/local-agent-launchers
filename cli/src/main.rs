@@ -130,7 +130,8 @@ fn main_inner(args: &[String]) -> Result<i32> {
         "catalog" => {
             let refresh = args.iter().any(|a| a == "--refresh");
             let ctx = LaunchContext::load("llm-harnesses", &args[1..], false, false)?;
-            let cat = ctx.discover(refresh)?;
+            let mut cat = ctx.discover(refresh)?;
+            harness_core::order::sort_for_display(&mut cat.models);
             println!("{}", serde_json::to_string_pretty(&cat)?);
             Ok(0)
         }
@@ -171,7 +172,9 @@ fn main_inner(args: &[String]) -> Result<i32> {
                 .ok_or_else(|| Error::msg("Usage: llm-harnesses launch <HARNESS> [ARGS...]"))?;
             dispatch_harness(target, &args[2..])
         }
-        other if ALL_HARNESSES.contains(&other) => dispatch_harness(other, &args[1..]),
+        other if ALL_HARNESSES.contains(&other) || other == "opencode2" => {
+            dispatch_harness(other, &args[1..])
+        }
         other => Err(Error::msg(format!(
             "Unknown command '{other}'. Run `llm-harnesses --help`."
         ))),

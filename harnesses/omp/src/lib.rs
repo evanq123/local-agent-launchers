@@ -155,7 +155,7 @@ fn configure_profile(
     cloud: &CloudPolicy,
 ) -> Result<bool> {
     let mut entries = Vec::with_capacity(models.len());
-    for m in models {
+    for m in harness_core::order::display_order(models) {
         let thinking = m.reasoning.as_ref().and_then(thinking_config);
         let modalities: Vec<&str> = m
             .input_modalities

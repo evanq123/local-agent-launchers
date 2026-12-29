@@ -39,9 +39,10 @@ fn openclaude_uses_isolated_home_and_generic_profiles_without_hardcoded_models()
     let settings: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join("settings.json")).unwrap()).unwrap();
     let opts = settings["modelPicker"]["options"].as_array().unwrap();
-    assert_eq!(opts[0]["model"], "qwen3:32b");
-    assert_eq!(opts[0]["behavesAs"], "claude-sonnet-4-20250514");
-    assert_eq!(opts[1]["behavesAs"], "claude-opus-4-7");
+    assert_eq!(opts[0]["model"], "custom-big-model");
+    assert_eq!(opts[0]["behavesAs"], "claude-opus-4-7");
+    assert_eq!(opts[1]["model"], "qwen3:32b");
+    assert_eq!(opts[1]["behavesAs"], "claude-sonnet-4-20250514");
 
     let env = build_env(
         &BTreeMap::from([

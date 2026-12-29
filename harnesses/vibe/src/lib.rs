@@ -298,7 +298,7 @@ pub fn configure(
     providers.push(prov);
     doc["providers"] = Item::ArrayOfTables(providers);
 
-    for m in models {
+    for m in harness_core::order::display_order(models) {
         let (thinking, levels) = thinking_levels(m.reasoning.as_ref());
         let mut t = Table::new();
         t["name"] = value(m.id.as_str());

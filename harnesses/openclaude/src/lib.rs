@@ -221,7 +221,7 @@ pub fn configure(
     }
 
     let mut options = Vec::with_capacity(models.len());
-    for m in models.iter().filter(|m| m.listed()) {
+    for m in harness_core::order::display_order(models).into_iter().filter(|m| m.listed()) {
         let tiers = m
             .reasoning
             .as_ref()

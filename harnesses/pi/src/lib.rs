@@ -100,7 +100,7 @@ fn configure_inner(
     preserve_default: bool,
 ) -> Result<()> {
     let mut entries = Vec::with_capacity(models.len());
-    for m in models {
+    for m in harness_core::order::display_order(models) {
         let modalities: Vec<&str> = m
             .input_modalities
             .iter()

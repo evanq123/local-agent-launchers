@@ -206,7 +206,7 @@ pub fn configure(
 
     let base = endpoint.normalized_base_url();
     let mut providers = Vec::with_capacity(models.len());
-    for m in models {
+    for m in harness_core::order::display_order(models) {
         let eff = if selected == Some(m.id.as_str()) {
             effort
         } else {

@@ -404,7 +404,8 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
     if args == ["--orca-models-json"] {
         let ctx = LaunchContext::load(HARNESS_NAME, &[], false, false)?;
         let models = ctx.discover(false)?.generation_models();
-        let payload = build_orca_picker_payload(&models, None, |id| format!("llm/{id}"), false);
+        let payload = build_orca_picker_payload(&models, None, |id| format!("llm/{id}"), false)
+            .with_terminal_launch();
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -414,6 +415,11 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
     }
 
     let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
+    if ctx.flags.effort.is_some() && ctx.flags.model.is_none() && !ctx.flags.pick_model {
+        return Err(Error::msg(
+            "OpenCode 2 --effort requires --model or --pick-model.",
+        ));
+    }
     let home = ctx.paths.harness_home(HARNESS_NAME);
     let plugin_dir = ensure_router_plugin(&ctx.paths)?;
     let cfg_file = configure(&home, &plugin_dir, None)?;

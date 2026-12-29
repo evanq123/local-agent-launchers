@@ -183,7 +183,7 @@ pub fn configure(
 ) -> Result<()> {
     ensure_private_dir(home)?;
     let mut model_entries = Vec::with_capacity(models.len());
-    for m in models {
+    for m in harness_core::order::display_order(models) {
         let modalities: Vec<&str> = m
             .input_modalities
             .iter()
@@ -409,6 +409,10 @@ pub fn install(paths: &HarnessPaths, _cfg: &WorkspaceConfig) -> Result<()> {
 }
 
 pub fn run(raw_args: &[String]) -> Result<i32> {
+    run_profile(raw_args, false)
+}
+
+pub fn run_profile(raw_args: &[String], web: bool) -> Result<i32> {
     let args = if raw_args.first().map(|s| s.as_str()) == Some("--") {
         &raw_args[1..]
     } else {
@@ -426,6 +430,11 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             |id| serde_json::to_string(&json!([DSH_PROVIDER, id])).unwrap_or_default(),
             true,
         );
+        let payload = if web {
+            payload
+        } else {
+            payload.with_terminal_launch()
+        };
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
