@@ -9,7 +9,7 @@ use harness_core::auth::resolve_auth;
 use harness_core::cloud::CloudPolicy;
 use harness_core::config::{EndpointConfig, WorkspaceConfig};
 use harness_core::contract::{
-    build_orca_picker_payload, handle_common_subcommand, select_model, LaunchContext,
+    build_fast_mode_picker_payload, handle_common_subcommand, LaunchContext,
 };
 use harness_core::discovery::ModelInfo;
 use harness_core::fixture::{FixtureConfig, FixtureServer};
@@ -26,7 +26,7 @@ use harness_core::platform::{
     write_json_pretty, FileLock, Platform,
 };
 use harness_core::privacy::build_private_env;
-use harness_core::reasoning::{resolve_effort, to_claude_cli_effort};
+use harness_core::reasoning::to_claude_cli_effort;
 use harness_core::{Error, Result};
 use serde_json::{json, Value};
 
@@ -40,6 +40,19 @@ const EMBEDDED_REGISTER_JS: &str = include_str!("../assets/router/hooks/register
 const EMBEDDED_ACP_PKG_JSON: &str = include_str!("../assets/acp/package.json");
 
 const ACP_PATCHES: &[(&str, &str, &str)] = &[
+    (
+        "claude-agent-acp/dist/v1/acp-agent.js",
+        "const userProvidedOptions = sessionMeta?.claudeCode?.options;",
+        r#"const clientOptions = sessionMeta?.claudeCode?.options;
+        const launch = JSON.parse(process.env.OPENCLAUDE_ACP_OPTIONS || "null");
+        if (launch?.model && [clientOptions?.model, clientOptions?.extraArgs?.model]
+            .some(model => model != null && model !== launch.model))
+            throw new Error("The ACP model differs from the model validated for --fast.");
+        const userProvidedOptions = launch ? {
+            ...clientOptions, ...launch,
+            extraArgs: { ...clientOptions?.extraArgs, ...launch.extraArgs },
+        } : clientOptions;"#,
+    ),
     (
         "claude-agent-acp/dist/session-titles.js",
         r#"return typeof query.generateSessionTitle === "function";"#,
@@ -320,6 +333,8 @@ pub fn build_env(
         &["ANTHROPIC_", "CLAUDE_"][..]
     };
     let mut env = build_private_env(HARNESS_NAME, inherited, cloud, paths, strip)?;
+    // Only this launch can supply the adapter's validated SDK overrides.
+    env.remove("OPENCLAUDE_ACP_OPTIONS");
     env.insert("CLAUDE_CONFIG_DIR".into(), home.display().to_string());
     env.insert("DISABLE_AUTO_COMPACT".into(), "0".into());
     env.insert("DISABLE_COMPACT".into(), "0".into());
@@ -643,7 +658,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         let models = cat.generation_models();
         let home = ctx.paths.harness_home(HARNESS_NAME);
         let current = native_selection(&home);
-        let payload = build_orca_picker_payload(&models, current.as_deref(), |id| id.to_string(), true);
+        let payload = build_fast_mode_picker_payload(&models, current.as_deref());
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -659,20 +674,24 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         return Ok(code);
     }
 
-    if args.first().map(|s| s.as_str()) == Some("--acp") {
-        return launch_acp(&args[1..]);
-    }
-
+    let acp = args.first().is_some_and(|s| s == "--acp");
+    let args = if acp { &args[1..] } else { args };
     let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
     let home = ctx.paths.harness_home(HARNESS_NAME);
-    ensure_private_dir(&home)?;
-    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME)?;
+    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME);
+    // Ordinary launches should still report a missing installation offline.
+    // For --fast, report a rejected model even without a client installed.
+    if !ctx.flags.fast && let Err(err) = executable {
+        return Err(err);
+    }
 
     let is_admin = matches!(
         ctx.flags.passthrough.first().map(|s| s.as_str()),
         Some("plugin" | "plugins")
     );
-    if is_admin || is_meta_flag(&ctx.flags.passthrough) {
+    if !acp && !ctx.flags.fast && (is_admin || is_meta_flag(&ctx.flags.passthrough)) {
+        ensure_private_dir(&home)?;
+        let executable = executable?;
         let env = build_env(
             &current_env(),
             &home,
@@ -686,27 +705,22 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.launch_inventory(true)?;
+    let mut models = ctx.launch_inventory(!acp)?;
     let saved = native_selection(&home);
-    let selected = select_model(
-        &mut models,
-        saved.as_deref(),
-        ctx.flags.model.as_deref(),
-        ctx.flags.pick_model,
-        ctx.flags.allow_unknown_model,
-        &ctx.config.defaults,
-        &ctx.config.model_overrides,
-    )?;
-
-    let chosen = models.iter().find(|m| m.id == selected);
-    let resolved_effort = resolve_effort(
-        ctx.flags.effort.as_deref(),
-        chosen.and_then(|m| m.reasoning.as_ref()),
-        &selected,
-    )?;
-
-    configure(&home, &models, Some(&selected), &ctx.endpoint)?;
-    let plugin_dir = ensure_router_plugin(&ctx.paths)?;
+    let (selected, effort) =
+        ctx.select_model_with_effort(&mut models, saved.as_deref(), !acp && ctx.flags.pick_model)?;
+    let executable = executable?;
+    let acp_runtime = if acp {
+        Some((Node::resolve(">=22")?, install_acp(&ctx.paths)?))
+    } else {
+        None
+    };
+    let startup_model = if acp {
+        saved.as_deref().unwrap_or(&selected)
+    } else {
+        &selected
+    };
+    configure(&home, &models, Some(startup_model), &ctx.endpoint)?;
     let mut env = build_env(
         &current_env(),
         &home,
@@ -717,8 +731,23 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         &ctx.paths,
     )?;
 
+    if let Some((runtime, adapter)) = acp_runtime {
+        env.insert("CLAUDE_CODE_EXECUTABLE".into(), executable.display().to_string());
+        env.insert("CLAUDE_AGENT_ACP_PROTOCOL".into(), "v1".into());
+        env.insert("LLM_CHAT_EFFORTS".into(), acp_efforts(&models)?);
+        if let Some(options) = acp_options(&selected, effort.as_deref(), ctx.flags.fast) {
+            env.insert("OPENCLAUDE_ACP_OPTIONS".into(), options.to_string());
+        }
+        runtime.apply(&mut env);
+        return exec_replace(&adapter, &[], &env);
+    }
+
+    let plugin_dir = ensure_router_plugin(&ctx.paths)?;
     let mut final_args = vec!["--plugin-dir".to_string(), plugin_dir.display().to_string()];
-    if let Some(ref eff) = resolved_effort {
+    if ctx.flags.fast {
+        final_args.extend(["--model".into(), selected, "--fast-mode".into(), "on".into()]);
+    }
+    if let Some(ref eff) = effort {
         env.insert("LLM_ROUTER_EFFORT".into(), eff.clone());
         final_args.extend(effort_args(eff, &ctx.flags.passthrough));
     }
@@ -727,40 +756,43 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     exec_replace(&executable, &final_args, &env)
 }
 
-fn launch_acp(args: &[String]) -> Result<i32> {
-    let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
-    let home = ctx.paths.harness_home(HARNESS_NAME);
-    ensure_private_dir(&home)?;
-    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME)?;
-    let runtime = Node::resolve(">=22")?;
-    let adapter = install_acp(&ctx.paths)?;
-    let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
+fn acp_options(selected: &str, effort: Option<&str>, fast: bool) -> Option<Value> {
+    let mut options = json!({});
+    if fast {
+        options["model"] = json!(selected);
+        options["extraArgs"] = json!({"fast-mode": "on"});
+    }
+    if let Some(level) = effort {
+        if let Some(tier) = to_claude_cli_effort(level) {
+            options["effort"] = json!(tier);
+            options["thinking"] = json!({"type": "adaptive"});
+        } else {
+            options["thinking"] = json!({"type": "disabled"});
+        }
+    }
+    (fast || effort.is_some()).then_some(options)
+}
 
-    let mut models = ctx.launch_inventory(false)?;
-    let saved = native_selection(&home);
-    let selected = select_model(
-        &mut models,
-        saved.as_deref(),
-        ctx.flags.model.as_deref(),
-        false,
-        ctx.flags.allow_unknown_model,
-        &ctx.config.defaults,
-        &ctx.config.model_overrides,
-    )?;
-    configure(&home, &models, saved.as_deref().or(Some(&selected)), &ctx.endpoint)?;
+#[test]
+fn acp_speed_and_effort_are_independent() {
+    assert_eq!(acp_options("chat", None, false), None);
+    assert_eq!(
+        acp_options("chat", None, true).unwrap(),
+        json!({"model": "chat", "extraArgs": {"fast-mode": "on"}})
+    );
+    assert_eq!(
+        acp_options("chat", Some("none"), true).unwrap(),
+        json!({"model": "chat", "extraArgs": {"fast-mode": "on"}, "thinking": {"type": "disabled"}})
+    );
+    assert_eq!(
+        acp_options("chat", Some("high"), false).unwrap(),
+        json!({"effort": "high", "thinking": {"type": "adaptive"}})
+    );
+}
 
-    let mut env = build_env(
-        &current_env(),
-        &home,
-        Some(&ctx.endpoint),
-        Some(&selected),
-        Some(auth.client_key()),
-        &ctx.cloud,
-        &ctx.paths,
-    )?;
-
+fn acp_efforts(models: &[ModelInfo]) -> Result<String> {
     let mut efforts_map = serde_json::Map::new();
-    for m in &models {
+    for m in models {
         let levels: Vec<String> = m
             .reasoning
             .as_ref()
@@ -776,13 +808,5 @@ fn launch_acp(args: &[String]) -> Result<i32> {
             }),
         );
     }
-    env.insert("CLAUDE_CODE_EXECUTABLE".into(), executable.display().to_string());
-    env.insert("CLAUDE_AGENT_ACP_PROTOCOL".into(), "v1".into());
-    env.insert(
-        "LLM_CHAT_EFFORTS".into(),
-        serde_json::to_string(&Value::Object(efforts_map))?,
-    );
-
-    runtime.apply(&mut env);
-    exec_replace(&adapter, &[], &env)
+    Ok(serde_json::to_string(&efforts_map)?)
 }

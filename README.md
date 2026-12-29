@@ -101,6 +101,26 @@ openclaude config init   # or: llm-harnesses config init
 
 See [`examples/config.example.toml`](examples/config.example.toml) for named endpoints, keyless/env/file auth, model capability overrides (glob patterns), and opt-in cloud providers.
 
+### Requesting fast mode
+
+For `openclaude` and `opencodex`, put `"fast_mode": true` on each [catalog model](#optional-catalogjson-format) that supports a faster service tier. Both launchers include that field on the corresponding `--orca-models-json` row. Other rows and other launchers omit it. A model name, a reasoning profile or a gateway URL never enables the flag.
+
+```sh
+openclaude --model example --fast
+opencodex --model example --fast --effort high
+openclaude --acp --model example --fast --effort high
+opencodex --acp --model example --fast
+```
+
+Use `--acp` first for ACP. The wrapper validates the exact launch model before starting the client. Unknown, ambiguous, unavailable and unsupported models fail even with `--allow-unknown-model`. Speed and reasoning are independent. `--effort fast` is an error. To disable reasoning where supported, use `--effort none` or `--effort off`.
+
+| Launcher | Terminal request | ACP request |
+|---|---|---|
+| OpenClaude | `--fast-mode on` | The pinned v1 adapter passes the same flag through SDK `extraArgs` |
+| OpenCodex | `-c 'service_tier="fast"'` | `CODEX_CONFIG` sets `service_tier` to `"fast"` |
+
+The request applies to this launch only. The wrappers leave saved speed preferences alone. OpenCodex also records the model's supported tiers in its generated model list. Upstream clients and endpoints can decline or ignore the request, and usage charges can differ. The wrapper does not retry with another model or lower effort. Later in-session model changes follow the native client's rules.
+
 ### Custom endpoint headers
 
 Set literal, **nonsecret** HTTP headers on a named endpoint. All nine wrappers send them during model discovery and use each client's native settings for generation. The separate Messages URL, when configured, receives the same headers and credential. Only configure trusted destinations.
@@ -323,6 +343,7 @@ Field reference:
 - `name`, `available` *(default `true`)*, `kind` (`"generation"` | `"embedding"` | `"rerank"`, default `"generation"` — coding harnesses automatically filter to available `"generation"` models).
 - `context_window` *(default `131072`)*, `max_output_tokens` *(default `16384`)*, `input_modalities` *(default `["text"]`)*.
 - `reasoning` *(optional)*: `{ "default": "<tier>", "options": { "<tier>": { "description": "...", "chat_template_kwargs": { ... } } } }`. Omit for non-reasoning models or standard OpenAI `reasoning_effort` passthrough.
+- `fast_mode` *(optional)* accepts only the boolean `true` as an opt-in. For example, `{"id":"example","fast_mode":true}` enables [fast mode](#requesting-fast-mode) for that ID. A direct `/models` row can advertise the same field. If a matching published entry exists, it must opt in and its catalog must be ready. An explicit live `false` or malformed value blocks the request on refresh. Discovery and ACP can use the existing catalog offline, so keep the published file up to date.
 - `sampling_defaults`, `auto_compact_threshold`, `claude_profile` *(all optional)*: per-model hints (can also be supplied locally via `[[model_overrides]]` in `config.toml`).
 
 ## Orca IDE Integration (Forked Orca Only)

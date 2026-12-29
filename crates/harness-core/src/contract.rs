@@ -20,6 +20,8 @@ pub struct OrcaPickerModel {
     pub name: String,
     pub context_window: u64,
     pub reasoning: serde_json::Value,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fast_mode: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -33,6 +35,24 @@ pub fn build_orca_picker_payload(
     current: Option<&str>,
     wire_id: impl Fn(&str) -> String,
     default_if_missing: bool,
+) -> OrcaPickerPayload {
+    picker_payload(models, current, wire_id, default_if_missing, false)
+}
+
+/// OpenClaude and OpenCodex use bare IDs and implement the --fast contract.
+pub fn build_fast_mode_picker_payload(
+    models: &[ModelInfo],
+    current: Option<&str>,
+) -> OrcaPickerPayload {
+    picker_payload(models, current, str::to_string, true, true)
+}
+
+fn picker_payload(
+    models: &[ModelInfo],
+    current: Option<&str>,
+    wire_id: impl Fn(&str) -> String,
+    default_if_missing: bool,
+    supports_fast: bool,
 ) -> OrcaPickerPayload {
     let models: Vec<_> = models
         .iter()
@@ -51,6 +71,7 @@ pub fn build_orca_picker_payload(
             id: wire_id(&m.id),
             name: m.id.clone(),
             context_window: m.context_window,
+            fast_mode: supports_fast && m.fast_mode,
             reasoning: m
                 .reasoning
                 .as_ref()
@@ -153,7 +174,12 @@ impl LaunchContext {
     ) -> Result<Self> {
         let paths = HarnessPaths::resolve();
         let config = WorkspaceConfig::load(&paths)?;
-        let flags = crate::flags::parse_wrapper_flags(raw_args, consume_model, consume_provider)?;
+        let flags = crate::flags::parse_launch_flags(
+            raw_args,
+            consume_model,
+            consume_provider,
+            consume_model && matches!(harness, "openclaude" | "opencodex"),
+        )?;
         let endpoint = config.resolve_endpoint(
             harness,
             flags.endpoint.as_deref(),
@@ -175,6 +201,47 @@ impl LaunchContext {
     /// before writing provider settings. Listings always use discover().
     pub fn launch_inventory(&self, force_refresh: bool) -> Result<Vec<ModelInfo>> {
         Ok(self.inventory(force_refresh)?.models)
+    }
+
+    /// Resolve both terminal and ACP controls before mutating the client's
+    /// home or starting an adapter. No fallback to a different fast route.
+    pub fn select_model_with_effort(
+        &self,
+        models: &mut Vec<ModelInfo>,
+        saved: Option<&str>,
+        pick: bool,
+    ) -> Result<(String, Option<String>)> {
+        let explicit = self.flags.model.as_deref();
+        let requested = explicit.or(saved.filter(|_| !pick));
+        if self.flags.fast
+            && let Some(id) = requested
+            && !models.iter().any(|m| m.id == id)
+        {
+            return Err(Error::msg(format!(
+                "Cannot use --fast with unknown model '{id}'. Choose a catalog model with fast_mode: true."
+            )));
+        }
+        let selected = select_model(
+            models,
+            saved,
+            explicit,
+            pick,
+            self.flags.allow_unknown_model,
+            &self.config.defaults,
+            &self.config.model_overrides,
+        )?;
+        let model = models.iter().find(|m| m.id == selected);
+        if self.flags.fast && !model.is_some_and(|m| m.fast_mode && m.is_available_generation()) {
+            return Err(Error::msg(format!(
+                "Model '{selected}' does not advertise fast_mode: true. Omit --fast or choose a supported model."
+            )));
+        }
+        let effort = crate::reasoning::resolve_effort(
+            self.flags.effort.as_deref(),
+            model.and_then(|m| m.reasoning.as_ref()),
+            &selected,
+        )?;
+        Ok((selected, effort))
     }
 
     fn inventory(&self, force_refresh: bool) -> Result<Catalog> {

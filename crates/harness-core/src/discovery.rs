@@ -1,6 +1,6 @@
 //! Universal model discovery: OpenAI /v1/models + optional enrichers + URL-scoped cache + overrides.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,6 +46,13 @@ pub struct ModelInfo {
     pub input_modalities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningProfile>,
+    /// An explicit capability of this exact route, never a launch default.
+    #[serde(
+        default,
+        deserialize_with = "fast_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub fast_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_defaults: Option<BTreeMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +65,10 @@ pub struct ModelInfo {
 
 fn optional_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
     Ok(Value::deserialize(d)?.as_bool())
+}
+
+fn fast_opt_in<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(optional_bool(d)? == Some(true))
 }
 
 fn default_true() -> bool {
@@ -94,6 +105,7 @@ impl ModelInfo {
             max_output_tokens: defaults.max_output_tokens,
             input_modalities: vec!["text".to_string()],
             reasoning: None,
+            fast_mode: false,
             sampling_defaults: None,
             auto_compact_threshold: None,
             claude_profile: None,
@@ -121,6 +133,27 @@ fn default_ready() -> String {
 }
 
 impl Catalog {
+    // Validate before filtering so a duplicate offline or hidden ID cannot
+    // accidentally grant a capability to another route with the same name.
+    fn validate_fast_modes(&mut self) {
+        if !self.models.iter().any(|m| m.fast_mode) {
+            return;
+        }
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for model in &self.models {
+            if !seen.insert(&model.id) {
+                duplicates.insert(model.id.clone());
+            }
+        }
+        for model in &mut self.models {
+            model.fast_mode &= self.gateway_status == "ready"
+                && model.is_available_generation()
+                && !model.id.trim().is_empty()
+                && !duplicates.contains(&model.id);
+        }
+    }
+
     pub fn generation_models(&self) -> Vec<ModelInfo> {
         self.models
             .iter()
@@ -285,11 +318,17 @@ pub(crate) fn discover_inventory(
         // An externally published picker may already omit the hidden routes.
         for model in cache.models.iter().filter(|m| !m.listed()) {
             if !file.models.iter().any(|m| m.id == model.id) {
-                file.models.push(model.clone());
+                let mut hidden = model.clone();
+                hidden.fast_mode = false;
+                file.models.push(hidden);
             }
         }
     }
-    let cached = published.or(local);
+    let has_published = published.is_some();
+    let mut cached = published.or(local);
+    if let Some(catalog) = &mut cached {
+        catalog.validate_fast_modes();
+    }
 
     // Keep the cache complete so changing filters also works offline.
     let filtered = |mut catalog: Catalog| {
@@ -364,24 +403,31 @@ pub(crate) fn discover_inventory(
             let Some(id) = row.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
                 continue;
             };
+            let prior = cached_by_id.get(id);
             let mut m = normalize_http_model(
                 id,
                 row,
                 litellm_info.get(id),
-                cached_by_id.get(id),
+                prior,
                 llamacpp_ctx,
                 defaults,
             );
+            // A matching published entry can enrich a plain /models row
+            // or veto an opt-in. Never carry a prior HTTP opt-in forward.
+            if let Some(entry) = prior.filter(|_| has_published) {
+                m.fast_mode = entry.fast_mode && (row.get("fast_mode").is_none() || m.fast_mode);
+            }
             apply_overrides(&mut m, overrides);
             models.push(m);
         }
 
-        let catalog = Catalog {
+        let mut catalog = Catalog {
             updated_at: now_epoch(),
             gateway_url: url.clone(),
             gateway_status: "ready".to_string(),
             models,
         };
+        catalog.validate_fast_modes();
         if let Err(err) = cache_inventory(endpoint, paths, &catalog) {
             eprintln!("Warning: could not update model cache ({err})");
         }
@@ -532,6 +578,7 @@ fn normalize_http_model(
         max_output_tokens: max_out,
         input_modalities: modalities,
         reasoning,
+        fast_mode: item.get("fast_mode").and_then(Value::as_bool) == Some(true),
         sampling_defaults,
         auto_compact_threshold,
         claude_profile: cached.and_then(|c| c.claude_profile.clone()),
@@ -585,6 +632,23 @@ pub fn apply_overrides(model: &mut ModelInfo, overrides: &[ModelOverrideRule]) {
 mod availability_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fast_mode_requires_a_fresh_boolean_opt_in() {
+        let model = |row: Value, cached: Option<&ModelInfo>| {
+            normalize_http_model("chat", &row, None, cached, None, &ModelDefaults::default())
+        };
+        let opted_in = model(json!({"fast_mode":true}), None);
+        assert!(opted_in.fast_mode);
+        for row in [
+            json!({}), json!({"fast_mode":false}), json!({"fast_mode":"true"}),
+            json!({"fast_mode":1}), json!({"fast_mode":null}),
+        ] {
+            let refreshed = model(row, Some(&opted_in));
+            assert!(!refreshed.fast_mode);
+            assert!(serde_json::to_value(refreshed).unwrap().get("fast_mode").is_none());
+        }
+    }
 
     #[test]
     fn missing_metadata_preserves_visibility_until_explicit_restoration() {

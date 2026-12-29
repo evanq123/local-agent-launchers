@@ -309,6 +309,13 @@ fn reasoning_effort_passthrough_and_profile_validation() {
         Some("high")
     );
     assert!(resolve_effort(Some("xhigh"), Some(&profile), "m").is_err());
+    let mut misleading = profile;
+    misleading.options.insert("fast".into(), ReasoningOption::default());
+    misleading.default = Some("fast".into());
+    for level in ["fast", " FAST ", "default"] {
+        let err = resolve_effort(Some(level), Some(&misleading), "m").unwrap_err();
+        assert!(err.to_string().contains("--fast"));
+    }
 }
 
 #[test]

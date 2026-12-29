@@ -45,12 +45,21 @@ impl ReasoningProfile {
     }
 }
 
-/// Normalize effort aliases (`off` / `fast` -> `none`).
+/// Normalize the `off` alias for disabled reasoning.
 pub fn normalize_effort(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "fast" => "none".to_string(),
+        "off" => "none".to_string(),
         other => other.to_string(),
     }
+}
+
+pub(crate) fn reject_fast_effort(raw: &str) -> Result<()> {
+    if raw.trim().eq_ignore_ascii_case("fast") {
+        return Err(Error::msg(
+            "'fast' is not a reasoning effort. Use --fast on a supported OpenClaude or OpenCodex model, or --effort none to disable reasoning.",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a requested effort against an optional model reasoning profile.
@@ -69,8 +78,12 @@ pub fn resolve_effort(
         return Ok(None);
     }
     if trimmed.eq_ignore_ascii_case("default") {
+        if let Some(default) = profile.and_then(|p| p.default.as_deref()) {
+            reject_fast_effort(default)?;
+        }
         return Ok(profile.and_then(|p| p.default.clone()));
     }
+    reject_fast_effort(trimmed)?;
     let normalized = normalize_effort(trimmed);
     if let Some(prof) = profile.filter(|p| !p.options.is_empty()) {
         if prof.options.contains_key(&normalized) {
