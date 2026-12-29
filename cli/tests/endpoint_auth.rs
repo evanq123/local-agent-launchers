@@ -13,6 +13,13 @@ fn catalog(root: &Path, harness: &str) -> Command {
     cmd.env_clear()
         .env("LLM_HARNESS_HOME", root)
         .args([harness, "catalog", "--refresh"]);
+    // Winsock needs the system directory even for a numeric loopback address.
+    // Do not inherit the rest of the runner's environment or any profile keys.
+    #[cfg(windows)]
+    cmd.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows SystemRoot"),
+    );
     cmd
 }
 
