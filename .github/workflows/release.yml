@@ -25,6 +25,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Check standalone installation, update and rollback
+        env:
+          LAUNCHER_TEST_BIN_DIR: ${{ github.workspace }}/target/debug
         run: |
           cargo build --locked --workspace
           cargo test --locked -p harness-core --lib updates::tests::standalone_install_update_and_rollback -- --ignored --exact

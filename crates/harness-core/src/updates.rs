@@ -537,8 +537,11 @@ mod tests {
         let host = target(p).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let exe = std::env::current_exe().unwrap();
-        let binaries = exe.parent().unwrap().parent().unwrap();
+        // Cargo can place the test itself several levels below the deliverables.
+        // Package the host binaries from the explicit build output directory.
+        let binaries = std::env::var_os("LAUNCHER_TEST_BIN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo.join("target/debug"));
         fs::copy(repo.join("Cargo.toml"), tmp.path().join("Cargo.toml")).unwrap();
         let python = if cfg!(windows) { "python" } else { "python3" };
         assert!(
