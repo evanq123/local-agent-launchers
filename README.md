@@ -1,8 +1,8 @@
 # Local Agent Launchers (`llm-harnesses`)
 
-Standalone, cross-platform Rust launchers, installers, and config adapters for local-first coding harnesses — decoupled from any specific gateway, model family, or host hardware.
+Standalone Rust launchers, installers and configuration adapters for nine coding clients. Run them in a terminal or connect an ACP host to a supported client. The launchers need no source checkout, desktop application or companion service.
 
-Use your own gateway or inference server on **Linux, macOS, and Windows**. Choose a harness that matches the [APIs your endpoint serves](#gateway-compatibility).
+Choose an inference endpoint on **Linux, macOS, and Windows**. Choose a harness that matches the [APIs your endpoint serves](#endpoint-compatibility).
 
 For browser automation, see the optional [Playwright CLI skill and MCP server](tools/playwright/README.md). Run `llm-harnesses install playwright` for a private runtime and headless browser on Linux x64 (glibc), Apple silicon or Windows x64.
 
@@ -68,17 +68,17 @@ openclaude update     # updates to latest upstream release safely
 openclaude rollback   # restores previous working release immediately
 ```
 
-## Gateway compatibility
+## Endpoint compatibility
 
-Set `base_url` to the OpenAI-compatible API prefix, usually ending in `/v1`. The harnesses use `GET /v1/models` for discovery unless a matching catalog is available. Generation requires the corresponding route below.
+Set `base_url` to the OpenAI-compatible API prefix, usually ending in `/v1`. The harnesses use `GET /v1/models` for discovery unless a matching catalog is available. Generation requires a compatible service implementing the corresponding route below.
 
-| Harness | Gateway API for generation |
+| Harness | API for generation |
 |---|---|
 | OpenClaude | Anthropic Messages (`/v1/messages`) |
 | OpenCodex | OpenAI Responses (`/v1/responses`) |
 | OpenCode, Qwen Code, Pi, OMP, DSH, Hermes, Vibe | OpenAI Chat Completions (`/v1/chat/completions`) |
 
-For a shared gateway, OpenClaude derives its root by removing the final `/v1`. For a separate Messages prefix, set `anthropic_base_url` on the endpoint to the trusted root before `/v1/messages`. Both URLs use the same endpoint credential.
+For a shared endpoint, OpenClaude derives its root by removing the final `/v1`. For a separate Messages prefix, set `anthropic_base_url` on the endpoint to the trusted root before `/v1/messages`. Both URLs use the same endpoint credential.
 
 A Chat Completions-only server needs gateway-side translation for OpenClaude and current OpenCodex. The wrappers pass through legacy `wire_api = "chat"` for older clients. [Current Codex](https://developers.openai.com/codex/config-reference/) accepts only `responses`. No specific gateway distribution or local translation service is required.
 
@@ -101,6 +101,28 @@ openclaude config init   # or: llm-harnesses config init
 
 See [`examples/config.example.toml`](examples/config.example.toml) for named endpoints, keyless/env/file auth, model capability overrides (glob patterns), and opt-in cloud providers.
 
+### Checking an endpoint
+
+```sh
+llm-harnesses doctor
+llm-harnesses doctor --endpoint team --json
+llm-harnesses catalog --endpoint team --refresh
+```
+
+`doctor` checks the selected profile and credential source, queries the live model list and reports missing runtime files, broken installations and invalid profile references. It omits addresses, credentials, paths, model IDs and server messages. It does not run clients, check runtime versions, change profiles or send inference requests. A successful listing can also come from a public endpoint. Unauthenticated `OPTIONS` requests check whether the generation routes advertise POST. An unknown result is inconclusive.
+
+Exit code 0 means no check failed. Missing optional clients and an unsupported model list are reported separately. Exit code 1 indicates a failed check, and 2 indicates invalid arguments or configuration.
+
+### Choosing a model without discovery
+
+On servers returning 404, 405 or 501 for `GET /v1/models`, check the API prefix first. Supply a matching catalog or give the launcher an exact model ID and opt in for this launch.
+
+```sh
+opencodex --endpoint team --model example --allow-unknown-model
+```
+
+The launcher uses configured model defaults for an unlisted ID. It does not publish that entry to the shared cache, infer Fast support or bypass explicit exclusions, known unavailability or provider restrictions. An authentication failure, server error, malformed response or failed connection during discovery stops the launch. Clients may save the selected ID in their own settings.
+
 ### Requesting fast mode
 
 For `openclaude` and `opencodex`, put `"fast_mode": true` on each [catalog model](#optional-catalogjson-format) that supports a faster service tier. Both launchers include that field on the corresponding `--orca-models-json` row. Other rows and other launchers omit it. A model name, a reasoning profile or a gateway URL never enables the flag.
@@ -112,7 +134,7 @@ openclaude --acp --model example --fast --effort high
 opencodex --acp --model example --fast
 ```
 
-Use `--acp` first for ACP. The wrapper validates the exact launch model before starting the client. Unknown, ambiguous, unavailable and unsupported models fail even with `--allow-unknown-model`. Speed and reasoning are independent. `--effort fast` is an error. To disable reasoning where supported, use `--effort none` or `--effort off`.
+Use `--acp` first for ACP. The wrapper validates the exact launch model before starting the client. Fast requests for unknown, ambiguous, unavailable and unsupported models fail even with `--allow-unknown-model`. Speed and reasoning are independent. `--effort fast` is an error. To disable reasoning where supported, use `--effort none` or `--effort off`.
 
 | Launcher | Terminal request | ACP request |
 |---|---|---|
@@ -129,14 +151,14 @@ Set literal, **nonsecret** HTTP headers on a named endpoint. All nine wrappers s
 [endpoints.team]
 base_url = "https://gateway.example.com/v1"
 anthropic_base_url = "https://gateway.example.com/anthropic"
-auth = { mode = "file", path = ".runtime/credentials/team/key" }
+auth = { mode = "file", path = "team-key" }
 
 [endpoints.team.headers]
 X-Workload = "interactive"
 X-Project = "example"
 ```
 
-Select the profile with `--endpoint team`. Relative credential paths resolve from the wrapper config directory, with the legacy workspace root checked first if configured. A different base URL supplied at launch clears profile headers, explicit profile authentication and the separate Messages URL. Discovery caches are separated by header values.
+Select the profile with `--endpoint team`. Relative paths for keys and catalogs resolve from the launcher configuration directory. A different base URL supplied at launch clears profile headers, explicit profile authentication and the separate Messages URL. Discovery caches are separated by header values.
 
 Clients can save these headers in generated settings. Keep keys in the separate `auth` file (mode `0600` in a `0700` directory). Use letters, digits and hyphens for names and single-line printable ASCII values. The wrappers reject case-insensitive duplicates, reserved authentication and transport headers, surrounding whitespace, dollar signs and leading `!` to prevent native clients from interpreting values as variables or commands.
 
@@ -269,12 +291,28 @@ All 9 harnesses launch **unmodified upstream releases** (zero source forks, zero
   - Installs cross-platform via `uv tool install` with zero source patches, shipping both `vibe` and `vibe-acp`.
   - Edits `~/.vibe/config.toml` in place so user settings (`enable_mcp`, approval modes, custom keys) are preserved, while wiring local models, setting `utility_models = active` in local-only mode (so titles/suggestions use your local model instead of Mistral cloud), and enforcing `VIBE_DISABLE_EXTERNAL_MONITORING=1`.
 
-## Gateway Integration
+## Endpoint configuration
 
-### Discovery & Auth
+### Model discovery
 
-- **Model discovery:** Harnesses query standard `GET /v1/models` and optionally enrich metadata from `/v1/model/info` (falling back to `/model/info`) and `/props`. Set `compat.exclude_models` in an endpoint profile to hide model IDs using case-insensitive `*` and `?` patterns. This applies to live and cached results and published catalogs. Removing a pattern restores cached entries without a refresh. If an endpoint doesn't advertise context windows, modalities, or reasoning tiers, fallbacks from `[defaults]` and optional glob rules in `[[model_overrides]]` apply cleanly (see [`examples/config.example.toml`](examples/config.example.toml)).
-- **Authentication (`auth.mode`):**
+Use `llm-harnesses catalog` to browse available models. A matching published file or a saved snapshot works offline. The `source` field identifies `file`, `cache` or `live`. Saved lists report `gateway_status` as `published` or `cached` instead of claiming live availability. A failed `catalog --refresh` exits nonzero and preserves the previous snapshot.
+
+The default discovery request is `GET /v1/models`. Set `metadata` inside an endpoint table to enable extra requests only on a trusted server. They send the same headers and credentials as the model list. Overriding the URL with a different address disables these probes.
+
+| Value | Additional requests |
+|---|---|
+| `"none"` (default) | None |
+| `"litellm"` | `/v1/model/info`, falling back to `/model/info` |
+| `"llamacpp"` | `/props` |
+| `"all"` | Both groups |
+
+If the service publishes visibility rules or limits only through LiteLLM metadata, use `metadata = "litellm"` or supply a matching published catalog. Set `compat.exclude_models` to block IDs with case-insensitive `*` and `?` patterns. Model defaults and glob overrides are shown in [the example configuration](examples/config.example.toml).
+
+### Authentication
+
+Starting in 0.6.0, the launcher ignores `LLM_HARNESSES_ROOT` and old checkout configuration and key files. Use the standard `config.toml` or a portable [launcher home](docs/portable-home.md). Put key files in private storage and use absolute paths or paths relative to that configuration directory. Existing explicit file profiles with absolute paths require no changes.
+
+- Select authentication with `auth.mode`.
   - `auto` (default) checks `LLM_GATEWAY_API_KEY`, `LLM_API_KEY`, `LLM_GATEWAY_KEY_FILE`, then the configured gateway key file. Automatic credentials apply only to the default profile at its configured URL. Other profiles using `auto` are keyless. Bind each additional profile with its own `env` or `file` setting.
   - `none` (keyless), `env` (`var = "..."`), or `file` (`path = "..."`, owner-only `0600` on Unix).
 - **Environment overrides:**
@@ -286,7 +324,7 @@ All 9 harnesses launch **unmodified upstream releases** (zero source forks, zero
 
 ### Optional `catalog.json` Format
 
-You **do not need** a `catalog.json` file — by default every harness discovers models directly over HTTP via `GET /v1/models`.
+A published catalog is optional. The launchers can discover models directly over HTTP or accept an explicit launch model on services without discovery.
 
 However, standard OpenAI `/v1/models` payloads rarely include context windows, output caps, multimodal capabilities, or model-specific reasoning options. If you run a gateway or script that aggregates multiple inference backends (or want instant offline model discovery without hitting `/v1/models` on every picker open), you can publish a `catalog.json` file and point `catalog_file` (in `config.toml`) or `LLM_CATALOG_FILE` / `ORCA_MODEL_CATALOG_FILE` at it.
 
@@ -294,7 +332,7 @@ Starting with 0.5.1, an optional boolean `catalog_visible` on a model row, its `
 
 New IDs default to visible. Conflicting live flags favor `false`. Missing or malformed flags retain the last known preference for that endpoint until a fresh boolean changes it. A successful discovery replaces the inventory, dropping removed IDs. The shared cache contains listed rows only. A private lookup scoped to the endpoint URL and headers preserves hidden metadata for exact matches. Neither stale nor unavailable models can be selected using `--allow-unknown-model`.
 
-> **URL scoping:** A `catalog.json` file is only used when its `gateway_url` matches the active endpoint's `base_url`. If you point a harness at a different `--base-url` or `--endpoint`, the mismatched catalog file is automatically ignored and live `/v1/models` discovery runs instead.
+Set `gateway_url` on published catalogs to bind them to one endpoint. Mismatched URLs are ignored. Files without a URL inherit the selected endpoint.
 
 Example `catalog.json`:
 

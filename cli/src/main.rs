@@ -1,5 +1,6 @@
 //! Optional umbrella CLI (`llm-harnesses`) dispatching to all 9 standalone harness crates.
 
+mod doctor;
 mod playwright;
 use harness_core::config::WorkspaceConfig;
 use harness_core::contract::LaunchContext;
@@ -45,6 +46,7 @@ fn print_help() {
          \n\
          USAGE:\n\
          \tllm-harnesses list\n\
+         \tllm-harnesses doctor [--endpoint NAME] [--json]\n\
          \tllm-harnesses config init [--force]\n\
          \tllm-harnesses config show\n\
          \tllm-harnesses catalog [--refresh] [--endpoint NAME] [--base-url URL]\n\
@@ -81,6 +83,7 @@ fn main_inner(args: &[String]) -> Result<i32> {
             println!("llm-harnesses {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
+        "doctor" => doctor::run(&paths, &args[1..]),
         "list" | "status" => {
             let rows: Vec<_> = ALL_HARNESSES
                 .iter()
