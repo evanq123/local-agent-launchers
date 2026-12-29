@@ -181,7 +181,16 @@ For an explicit choice set `LLM_HARNESS_NODE` to a stable path ending in `node` 
 
 ## Opt-In Cloud Providers (Local-Only by Default)
 
-By default (`[cloud] mode = "none"`), all harnesses strip cloud vendor API keys and disable built-in cloud catalogs so only your configured local endpoint is reachable. **Vendor telemetry (`OTEL_*`, analytics, auto-updaters) is always disabled**, even when cloud providers are opted in.
+The default `[cloud] mode = "none"` filters vendor credentials and configures the selected endpoint. This is a launch policy. The endpoint may itself be remote, and native tools, plugins and saved logins can have network access. The wrappers request telemetry opt-outs even when cloud providers are enabled.
+
+### Keeping native settings
+
+The launchers check saved providers and roles before changing managed settings. If a profile conflicts with the policy and the client cannot filter it at runtime, the launcher stops and keeps the file. Allow only the providers you intend to use, or set `LLM_HARNESS_HOME` to a separate absolute path and run `llm-harnesses install <harness>` there. Keep that environment variable set for subsequent launches. This separate home starts without your original sessions or credentials.
+
+- Qwen keeps folder trust and enforced authentication. Incompatible authentication settings stop the launch.
+- Pi, OMP, Hermes and Vibe preserve compatible native providers and reject conflicting saved routes. Review saved fallback roles as well as the default model. Vibe respects unmarked model restrictions, including lists from older launchers.
+- OpenCode filters providers at runtime and checks the selected endpoint before attaching credentials. DSH keeps settings outside its managed blocks.
+- Existing configuration files can be reformatted, and YAML comments may be lost on write. These checks cannot restore settings removed before this update.
 
 Opt in globally, per harness, or per session:
 
@@ -266,12 +275,13 @@ All 9 harnesses launch **unmodified upstream releases** (zero source forks, zero
 
 - **Model discovery:** Harnesses query standard `GET /v1/models` and optionally enrich metadata from `/v1/model/info` (falling back to `/model/info`) and `/props`. Set `compat.exclude_models` in an endpoint profile to hide model IDs using case-insensitive `*` and `?` patterns. This applies to live and cached results and published catalogs. Removing a pattern restores cached entries without a refresh. If an endpoint doesn't advertise context windows, modalities, or reasoning tiers, fallbacks from `[defaults]` and optional glob rules in `[[model_overrides]]` apply cleanly (see [`examples/config.example.toml`](examples/config.example.toml)).
 - **Authentication (`auth.mode`):**
-  - `auto` *(default)*: checks `LLM_GATEWAY_API_KEY` / `LLM_API_KEY` → `LLM_GATEWAY_KEY_FILE` → `~/.config/llm-harnesses/gateway-key` → falls back to keyless mode for local servers like Ollama or llama.cpp.
+  - `auto` (default) checks `LLM_GATEWAY_API_KEY`, `LLM_API_KEY`, `LLM_GATEWAY_KEY_FILE`, then the configured gateway key file. Automatic credentials apply only to the default profile at its configured URL. Other profiles using `auto` are keyless. Bind each additional profile with its own `env` or `file` setting.
   - `none` (keyless), `env` (`var = "..."`), or `file` (`path = "..."`, owner-only `0600` on Unix).
 - **Environment overrides:**
   - `LLM_ENDPOINT` — select a named `[endpoints.<name>]` profile from `config.toml`
   - `LLM_GATEWAY_URL` / `LLM_BASE_URL` — override the active endpoint base URL
-  - `LLM_GATEWAY_API_KEY` / `LLM_API_KEY` / `LLM_GATEWAY_KEY_FILE` — override bearer authentication
+  - Changing a URL with `--base-url` or the environment drops stored authentication, custom headers and a separate Messages endpoint. For a trusted override, use `--api-key-env DESTINATION_KEY` with a variable containing that destination's key. Never put a secret on the command line.
+  - `LLM_GATEWAY_KEY_FILE` participates in automatic lookup only. It cannot override `none` or replace a named profile credential. Nested router refreshes reuse the selected key only within the original launcher, profile and endpoint URLs.
   - `LLM_CATALOG_FILE` / `ORCA_MODEL_CATALOG_FILE` — optional pre-published `catalog.json` fast-path cache (see schema below)
 
 ### Optional `catalog.json` Format
