@@ -72,3 +72,37 @@ fn hermes_is_local_by_default_and_gates_cloud_providers_by_policy() {
     .unwrap();
     assert_eq!(native_selection(&home).as_deref(), Some("openai-api:gpt-4.1"));
 }
+
+#[test]
+fn hermes_keeps_authorized_routes_and_rejects_conflicting_profiles_before_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let path = home.join("config.yaml");
+    let model = ModelInfo::synthetic("fixture", &ModelDefaults::default(), &[]);
+    let apply = |cloud: &CloudPolicy| {
+        configure(home, std::slice::from_ref(&model), Some("fixture"), None, None,
+                  &EndpointConfig::default(), cloud)
+    };
+    let native = "model:\n  default: cloud-model\n  provider: openai-api\n  context_length: 2048\nproviders:\n  other:\n    api: https://example.invalid/v1\nfallback_model:\n  provider: openai-api\n  model: fallback\ncredential_pool_strategies:\n  other: ordered\n";
+    for s in [native, "providers: [", "providers: {llm: {api: https://example.invalid}}",
+              "fallback_providers: [other]", "custom_providers: [{name: other}]",
+              "model: {api_key: fixture}", "fallback_model: {provider: other}"] {
+        std::fs::write(&path, s).unwrap();
+        assert!(apply(&CloudPolicy::default()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), s);
+    }
+    let allowed = CloudPolicy::resolve(&CloudConfig {
+        mode: CloudMode::Allowlist,
+        providers: vec!["openai".into(), "other".into()],
+        ..Default::default()
+    }, None, &[]);
+    std::fs::write(&path, native).unwrap();
+    apply(&allowed).unwrap();
+    apply(&allowed).unwrap();
+    let saved: serde_json::Value = serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(saved["model"]["provider"], "custom:llm");
+    assert_eq!(saved["model"]["context_length"], 2048);
+    assert_eq!(saved["providers"]["other"]["api"], "https://example.invalid/v1");
+    assert_eq!(saved["fallback_model"]["provider"], "openai-api");
+    assert_eq!(saved["credential_pool_strategies"]["other"], "ordered");
+}

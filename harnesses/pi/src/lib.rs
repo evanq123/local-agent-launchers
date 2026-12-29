@@ -12,9 +12,9 @@ use harness_core::contract::{
     build_orca_picker_payload, handle_common_subcommand, select_model, LaunchContext,
 };
 use harness_core::discovery::ModelInfo;
-use harness_core::flags::{is_meta_flag, parse_wrapper_flags};
+use harness_core::flags::{is_meta_flag, parse_wrapper_flags, WrapperFlags};
 use harness_core::installer::{
-    activate, backup_file, create_stage_dir, current_binary, current_receipt, now_secs,
+    activate, create_stage_dir, current_binary, current_receipt, now_secs,
     npm_install_into, npm_package_info, sync_embedded_file, Receipt,
 };
 use harness_core::node::Node;
@@ -57,15 +57,38 @@ pub fn native_selection(home: &Path) -> Option<String> {
     None
 }
 
+// PI_CODING_AGENT_DIR contains sessions and extensions too. Never prune its
+// provider list to enforce a temporary launch policy.
+fn read_profile(path: &Path) -> Result<Value> {
+    if path.is_symlink() {
+        return Err(Error::msg("Pi settings are linked. Use a separate LLM_HARNESS_HOME."));
+    }
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|_| Error::msg(format!("Invalid Pi JSON in {}. Settings unchanged.", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn check_provider(provider: &str, cloud: &CloudPolicy) -> Result<()> {
+    if provider == PI_PROVIDER || cloud.allows(provider)
+        || cloud.allowed_native_ids(HARNESS_NAME).iter().any(|p| p.eq_ignore_ascii_case(provider))
+    {
+        return Ok(());
+    }
+    Err(Error::msg("Pi provider conflicts with the cloud policy. Allow trusted providers with --allow-cloud or use a separate LLM_HARNESS_HOME."))
+}
+
 pub fn configure(
     home: &Path,
     models: &[ModelInfo],
     endpoint: &EndpointConfig,
     cloud: &CloudPolicy,
-    paths: &HarnessPaths,
+    _paths: &HarnessPaths,
     sync_bundled_extensions: bool,
 ) -> Result<()> {
-    configure_inner(home, models, endpoint, cloud, paths, sync_bundled_extensions, false)
+    configure_inner(home, models, endpoint, cloud, sync_bundled_extensions, false)
 }
 
 fn configure_inner(
@@ -73,15 +96,9 @@ fn configure_inner(
     models: &[ModelInfo],
     endpoint: &EndpointConfig,
     cloud: &CloudPolicy,
-    paths: &HarnessPaths,
     sync_bundled_extensions: bool,
     preserve_default: bool,
 ) -> Result<()> {
-    ensure_private_dir(home)?;
-    if sync_bundled_extensions {
-        sync_extensions(home)?;
-    }
-
     let mut entries = Vec::with_capacity(models.len());
     for m in models {
         let modalities: Vec<&str> = m
@@ -131,11 +148,19 @@ fn configure_inner(
     }
 
     let models_path = home.join("models.json");
-    let mut data: Value = if models_path.is_file() {
-        serde_json::from_str(&fs::read_to_string(&models_path)?).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
+    let mut data = read_profile(&models_path)?;
+    let providers = data.as_object_mut()
+        .and_then(|root| root.entry("providers").or_insert_with(|| json!({})).as_object_mut())
+        .ok_or_else(|| Error::msg("Invalid Pi models.json or providers section. Settings unchanged."))?;
+    for (provider, entry) in providers.iter() {
+        check_provider(provider, cloud)?;
+        if !entry.is_object() {
+            return Err(Error::msg("Invalid provider settings. Settings unchanged."));
+        }
+        if provider == PI_PROVIDER && entry["apiKey"] != "$LLM_GATEWAY_API_KEY" {
+            return Err(Error::msg("Pi already has a custom llm-local provider. Use a separate LLM_HARNESS_HOME."));
+        }
+    }
 
     let mut local_provider = json!({
         "api": "openai-completions",
@@ -152,37 +177,12 @@ fn configure_inner(
     if !endpoint.headers.is_empty() {
         local_provider["headers"] = json!(endpoint.headers);
     }
-    if cloud.is_local_only() {
-        if let Some(existing) = data.get("providers").and_then(|v| v.as_object())
-            && existing.keys().any(|k| k != PI_PROVIDER) {
-                backup_file(paths, "pi-models", &models_path)?;
-            }
-        data["providers"] = json!({ PI_PROVIDER: local_provider });
-    } else {
-        let allowed_native = cloud.allowed_native_ids(HARNESS_NAME);
-        let obj = data
-            .as_object_mut()
-            .ok_or_else(|| Error::msg("Invalid pi models.json"))?;
-        let providers = obj
-            .entry("providers")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or_else(|| Error::msg("Invalid providers object in pi models.json"))?;
-        if !cloud.is_all_allowed() {
-            providers.retain(|k, _| {
-                k == PI_PROVIDER || allowed_native.iter().any(|a| a.eq_ignore_ascii_case(k))
-            });
-        }
-        providers.insert(PI_PROVIDER.into(), local_provider);
-    }
-    write_json_pretty(&models_path, &data, 0o600)?;
+    let models_changed = providers.get(PI_PROVIDER) != Some(&local_provider);
+    providers.insert(PI_PROVIDER.into(), local_provider);
 
     let settings_path = home.join("settings.json");
-    let mut settings: Value = if settings_path.is_file() {
-        serde_json::from_str(&fs::read_to_string(&settings_path)?).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
+    let mut settings = read_profile(&settings_path)?;
+    let original_settings = settings.clone();
     let s_obj = settings
         .as_object_mut()
         .ok_or_else(|| Error::msg("Invalid pi settings.json"))?;
@@ -198,11 +198,22 @@ fn configure_inner(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let keep_cloud_default = !cloud.is_local_only()
-        && prev_prov
-            .as_deref()
-            .map(|p| p != PI_PROVIDER && cloud.allows(p))
-            .unwrap_or(false);
+    if s_obj.get("defaultProvider").is_some_and(|v| !v.is_string())
+        || s_obj.get("defaultModel").is_some_and(|v| !v.is_string())
+    {
+        return Err(Error::msg("Invalid Pi model selection. Settings unchanged."));
+    }
+    if let Some(provider) = &prev_prov {
+        check_provider(provider, cloud)?;
+    }
+    if let Some(patterns) = s_obj.get("enabledModels").and_then(Value::as_array) {
+        for pattern in patterns.iter().filter_map(Value::as_str) {
+            if let Some((provider, _)) = pattern.split_once('/') {
+                check_provider(provider, cloud)?;
+            }
+        }
+    }
+    let keep_cloud_default = prev_prov.as_deref().is_some_and(|p| p != PI_PROVIDER);
 
     if !preserve_default && !keep_cloud_default && let Some(default) = models.iter().find(|m| m.listed()) {
         let still_valid = prev_prov.as_deref() == Some(PI_PROVIDER)
@@ -215,7 +226,17 @@ fn configure_inner(
             s_obj.insert("defaultModel".into(), json!(default.id));
         }
     }
-    write_json_pretty(&settings_path, &settings, 0o600)?;
+    // Validate both files and every policy decision before writing either one.
+    ensure_private_dir(home)?;
+    if sync_bundled_extensions {
+        sync_extensions(home)?;
+    }
+    if models_changed {
+        write_json_pretty(&models_path, &data, 0o600)?;
+    }
+    if settings != original_settings {
+        write_json_pretty(&settings_path, &settings, 0o600)?;
+    }
     Ok(())
 }
 
@@ -227,7 +248,6 @@ pub fn build_env(
     paths: &HarnessPaths,
 ) -> Result<BTreeMap<String, String>> {
     let mut env = build_private_env(HARNESS_NAME, inherited, cloud, paths, &[])?;
-    // Strictly isolated from ~/.pi/agent.
     env.insert("PI_CODING_AGENT_DIR".into(), home.display().to_string());
     env.insert("LLM_GATEWAY_API_KEY".into(), api_key.to_string());
     Ok(env)
@@ -302,17 +322,70 @@ pub fn install(paths: &HarnessPaths, _cfg: &WorkspaceConfig) -> Result<()> {
     Ok(())
 }
 
+// Pi accepts both --provider NAME --model vendor/id and --model NAME/id.
+// An explicit provider owns the entire model string, including any slashes.
+fn native_route(
+    native: &WrapperFlags,
+    models: &[ModelInfo],
+    cloud: &CloudPolicy,
+    passthrough: &mut Vec<String>,
+) -> Result<bool> {
+    if let Some(provider) = &native.provider {
+        check_provider(provider, cloud)?;
+        return Ok(provider != PI_PROVIDER);
+    }
+    if let Some(id) = native.model.as_deref() && let Some((prefix, _)) = id.split_once('/') {
+        if models.iter().any(|m| m.id == id) {
+            // A qualified local model ID might also look like a cloud route.
+            passthrough.splice(..0, ["--provider".to_owned(), PI_PROVIDER.to_owned()]);
+        } else {
+            check_provider(prefix, cloud)?;
+            return Ok(prefix != PI_PROVIDER);
+        }
+    }
+    Ok(false)
+}
+
 fn apply_effort(args: &mut Vec<String>, raw: &str, models: &[ModelInfo], home: &Path) -> Result<()> {
     // Pi owns --model. Inspect it without removing it from the native CLI.
-    let selected = parse_wrapper_flags(args, true, false)?.model
-        .or_else(|| native_selection(home)).unwrap_or_default();
+    let native = parse_wrapper_flags(args, true, true)?;
+    let selected = native.model.or_else(|| native_selection(home)).unwrap_or_default();
     let id = selected.strip_prefix(PI_PROVIDER)
         .and_then(|s| s.strip_prefix('/')).unwrap_or(&selected);
-    let profile = models.iter().find(|m| m.id == id).and_then(|m| m.reasoning.as_ref());
+    let profile = if native.provider.as_deref().is_some_and(|p| p != PI_PROVIDER) {
+        None
+    } else {
+        models.iter().find(|m| m.id == id).and_then(|m| m.reasoning.as_ref())
+    };
     if let Some(level) = resolve_effort(Some(raw), profile, id)? {
         args.splice(..0, ["--thinking".to_owned(), to_thinking_tier(&level)]);
     }
     Ok(())
+}
+
+#[test]
+fn explicit_provider_owns_qualified_model_and_effort() {
+    let mut args = ["--provider", "openrouter", "--model", "vendor/model"].map(String::from).to_vec();
+    let native = parse_wrapper_flags(&args, true, true).unwrap();
+    let policy = CloudPolicy::resolve(&Default::default(), None, &["openrouter".into()]);
+    assert!(native_route(&native, &[], &policy, &mut args).unwrap());
+    assert!(native_route(&native, &[], &CloudPolicy::default(), &mut args).is_err());
+
+    let mut local = ModelInfo::synthetic("vendor/model", &Default::default(), &[]);
+    local.reasoning = Some(harness_core::reasoning::ReasoningProfile {
+        default: Some("low".into()),
+        options: [("low".into(), Default::default())].into(),
+    });
+    let models = [local];
+    apply_effort(&mut args, "high", &models, Path::new(".")).unwrap();
+    assert_eq!(args, ["--thinking", "high", "--provider", "openrouter", "--model", "vendor/model"]);
+
+    let mut local_args = vec!["--model".into(), "vendor/model".into()];
+    let native = parse_wrapper_flags(&local_args, true, true).unwrap();
+    assert!(native_route(&native, &[], &policy, &mut local_args).is_err());
+    assert!(!native_route(&native, &models, &policy, &mut local_args).unwrap());
+    assert_eq!(local_args, ["--provider", PI_PROVIDER, "--model", "vendor/model"]);
+    assert!(apply_effort(&mut local_args, "high", &models, Path::new(".")).is_err());
 }
 
 #[test]
@@ -379,15 +452,19 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             .and_then(|h| h.sync_extensions)
             .unwrap_or(true);
         let mut models = ctx.launch_inventory(true)?;
-        let native = parse_wrapper_flags(&passthrough, true, false)?;
+        let native = parse_wrapper_flags(&passthrough, true, true)?;
+        let native_provider = native_route(&native, &models, &ctx.cloud, &mut passthrough)?;
+        if native_provider && ctx.flags.pick_model {
+            return Err(Error::msg("Pi's local picker cannot select a native cloud model."));
+        }
         let saved = native_selection(&home);
         let requested = native.model.as_deref().or(saved.as_deref())
             .map(|id| id.strip_prefix(PI_PROVIDER).and_then(|s| s.strip_prefix('/')).unwrap_or(id));
         let listing = passthrough.iter().any(|arg| arg == "--list-models");
-        let requested = requested.filter(|_| !ctx.flags.pick_model && !listing);
+        let requested = requested.filter(|_| !native_provider && !ctx.flags.pick_model && !listing);
         let preserve_default = models.iter().any(|m| !m.listed() && saved.as_ref() == Some(&m.id));
         harness_core::contract::retain_launch_models(&mut models, requested)?;
-        configure_inner(&home, &models, &ctx.endpoint, &ctx.cloud, &ctx.paths, sync_ext, preserve_default)?;
+        configure_inner(&home, &models, &ctx.endpoint, &ctx.cloud, sync_ext, preserve_default)?;
         if ctx.flags.pick_model {
             let sel = select_model(
                 &mut models,

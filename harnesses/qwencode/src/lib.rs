@@ -13,7 +13,7 @@ use harness_core::contract::{
 use harness_core::discovery::ModelInfo;
 use harness_core::flags::is_meta_flag;
 use harness_core::installer::{
-    activate, backup_file, create_stage_dir, current_binary, current_receipt, now_secs,
+    activate, create_stage_dir, current_binary, current_receipt, now_secs,
     npm_install_into, npm_package_info, Receipt,
 };
 use harness_core::node::Node;
@@ -111,6 +111,75 @@ fn qwen_capabilities(model: &ModelInfo, endpoint: &EndpointConfig, effort: Optio
     result
 }
 
+fn section<'a>(settings: &'a mut Value, key: &str) -> Result<&'a mut serde_json::Map<String, Value>> {
+    settings
+        .as_object_mut()
+        .and_then(|root| root.entry(key).or_insert_with(|| json!({})).as_object_mut())
+        .ok_or_else(|| {
+            Error::msg(format!(
+                "Invalid Qwen settings section '{key}'. Settings unchanged."
+            ))
+        })
+}
+
+// QWEN_HOME also owns sessions and tools. Do not hide saved providers by deleting
+// them, or replace a user's security object just to select the OpenAI protocol.
+fn check_profile(settings: &mut Value, cloud: &CloudPolicy) -> Result<()> {
+    for field in ["modelProviders", "providerProtocol"] {
+        for (provider, value) in section(settings, field)? {
+            if provider == "llm" {
+                let managed = match field {
+                    "modelProviders" => value
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().all(|m| m["envKey"] == "LLM_GATEWAY_API_KEY")),
+                    _ => value == "openai",
+                };
+                if !managed {
+                    return Err(Error::msg(
+                        "Qwen already has a custom 'llm' provider. Use an isolated LLM_HARNESS_HOME.",
+                    ));
+                }
+            } else if !cloud.allows(provider) {
+                return Err(Error::msg(
+                    "Saved Qwen providers conflict with the cloud policy. Allow the trusted providers explicitly or use an isolated LLM_HARNESS_HOME.",
+                ));
+            }
+        }
+    }
+
+    // Respect an enforced authentication policy even if another provider is allowed.
+    if !cloud.is_local_only() && settings.get("security").is_none() {
+        return Ok(());
+    }
+    let security = section(settings, "security")?;
+    if !cloud.is_local_only() && !security.contains_key("auth") {
+        return Ok(());
+    }
+    let auth = security
+        .entry("auth")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| Error::msg("Invalid Qwen authentication settings. Settings unchanged."))?;
+    if auth.get("enforcedType").is_some_and(|v| v != "openai")
+        || auth.get("useExternal").is_some_and(|v| v != false)
+        || ["apiKey", "baseUrl"]
+            .iter()
+            .any(|key| auth.get(*key).is_some_and(|v| !v.is_null() && v != ""))
+        || auth
+            .get("selectedType")
+            .is_some_and(|v| v != "openai" && !v.as_str().is_some_and(|id| cloud.allows(id)))
+    {
+        return Err(Error::msg(
+            "Qwen authentication settings conflict with this launcher. Use a compatible profile. Settings unchanged.",
+        ));
+    }
+    if cloud.is_local_only() {
+        auth.entry("selectedType")
+            .or_insert_with(|| json!("openai"));
+    }
+    Ok(())
+}
+
 pub fn configure(
     home: &Path,
     models: &[ModelInfo],
@@ -118,15 +187,22 @@ pub fn configure(
     effort: Option<&str>,
     endpoint: &EndpointConfig,
     cloud: &CloudPolicy,
-    paths: &HarnessPaths,
+    _paths: &HarnessPaths,
 ) -> Result<()> {
     ensure_private_dir(home)?;
     let settings_path = home.join("settings.json");
-    let mut data: Value = if settings_path.is_file() {
-        serde_json::from_str(&fs::read_to_string(&settings_path)?).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
+    if settings_path.is_symlink() {
+        return Err(Error::msg(
+            "Qwen settings.json is a link. Use an isolated LLM_HARNESS_HOME.",
+        ));
+    }
+    let mut data: Value = match fs::read_to_string(&settings_path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|_| Error::msg("Invalid Qwen settings.json. Settings unchanged."))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.into()),
     };
+    check_profile(&mut data, cloud)?;
 
     let base = endpoint.normalized_base_url();
     let mut providers = Vec::with_capacity(models.len());
@@ -154,57 +230,18 @@ pub fn configure(
         providers.push(entry);
     }
 
-    if cloud.is_local_only() && settings_path.is_file() {
-        let has_extra = data
-            .get("modelProviders")
-            .and_then(|v| v.as_object())
-            .map(|m| m.keys().any(|k| k != "llm"))
-            .unwrap_or(false);
-        if has_extra {
-            backup_file(paths, "qwencode", &settings_path)?;
-        }
-    }
-
-    let obj = data
-        .as_object_mut()
-        .ok_or_else(|| Error::msg("Invalid qwencode settings.json"))?;
-
-    if cloud.is_local_only() {
-        obj.insert("modelProviders".into(), json!({"llm": providers}));
-        obj.insert("providerProtocol".into(), json!({"llm": "openai"}));
-        obj.insert("security".into(), json!({"auth": {"selectedType": "openai"}}));
-    } else {
-        obj.entry("modelProviders")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .map(|m| m.insert("llm".into(), Value::Array(providers)));
-        obj.entry("providerProtocol")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .map(|m| m.insert("llm".into(), json!("openai")));
-    }
-
+    section(&mut data, "modelProviders")?.insert("llm".into(), Value::Array(providers));
+    section(&mut data, "providerProtocol")?.insert("llm".into(), json!("openai"));
     if let Some(sel) = selected {
-        obj.entry("model")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .map(|m| m.insert("name".into(), json!(sel)));
+        section(&mut data, "model")?.insert("name".into(), json!(sel));
     }
 
-    // Always keep vendor telemetry disabled.
-    obj.insert("privacy".into(), json!({"usageStatisticsEnabled": false}));
-    obj.entry("general")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .map(|g| g.insert("enableAutoUpdate".into(), json!(false)));
-    obj.insert(
-        "telemetry".into(),
-        json!({
-            "enabled": false,
-            "logPrompts": false,
-            "includeSensitiveSpanAttributes": false
-        }),
-    );
+    section(&mut data, "privacy")?.insert("usageStatisticsEnabled".into(), json!(false));
+    section(&mut data, "general")?.insert("enableAutoUpdate".into(), json!(false));
+    let telemetry = section(&mut data, "telemetry")?;
+    for key in ["enabled", "logPrompts", "includeSensitiveSpanAttributes"] {
+        telemetry.insert(key.into(), json!(false));
+    }
 
     write_json_pretty(&settings_path, &data, 0o600)?;
     Ok(())

@@ -84,3 +84,51 @@ fn sync_preserves_custom_permissions_and_preexisting_extensions() {
     assert_eq!(fs::read_to_string(perms).unwrap(), "{}");
     assert_eq!(fs::read_to_string(legacy).unwrap(), "// user extension");
 }
+
+#[test]
+fn pi_checks_both_profile_files_before_changing_either() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let home = paths.harness_home("pi");
+    fs::create_dir_all(&home).unwrap();
+    let catalog = home.join("models.json");
+    let settings = home.join("settings.json");
+    let allow = CloudPolicy::resolve(&CloudConfig {
+        mode: CloudMode::Allowlist,
+        providers: vec!["openai".into()],
+        ..Default::default()
+    }, None, &[]);
+    let local = CloudPolicy::default();
+    let model = ModelInfo::synthetic("local", &ModelDefaults::default(), &[]);
+    let run = |policy| configure(&home, std::slice::from_ref(&model), &EndpointConfig::default(), policy, &paths, true);
+    let saved = r#"{"providers":{"openai":{"custom":true}},"keep":42}"#;
+    let prefs = r#"{"defaultProvider":"openai","defaultModel":"other","editor":{"theme":"custom"}}"#;
+    for (policy, raw, options) in [
+        (&local, saved, "{}"),
+        (&local, "{}", prefs),
+        (&local, "{}", r#"{"enabledModels":["openai/*"]}"#),
+        (&allow, r#"{"providers":{"anthropic":{}}}"#, "{}"),
+        (&allow, "{}", r#"{"defaultProvider":"anthropic"}"#),
+        (&allow, r#"{"providers":{"llm-local":{"baseUrl":"existing"}}}"#, "{}"),
+        (&allow, "{", prefs),
+        (&allow, saved, "{"),
+        (&allow, saved, r#"{"defaultProvider":[]}"#),
+    ] {
+        fs::write(&catalog, raw).unwrap();
+        fs::write(&settings, options).unwrap();
+        assert!(run(policy).is_err());
+        assert_eq!(fs::read_to_string(&catalog).unwrap(), raw);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), options);
+        assert!(!home.join("extensions").exists());
+    }
+    fs::write(&catalog, saved).unwrap();
+    fs::write(&settings, prefs).unwrap();
+    run(&allow).unwrap();
+    let providers: serde_json::Value = serde_json::from_slice(&fs::read(catalog).unwrap()).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    assert_eq!(providers["providers"]["openai"]["custom"], true);
+    assert_eq!(providers["keep"], 42);
+    assert_eq!(config["defaultProvider"], "openai");
+    assert_eq!(config["defaultModel"], "other");
+    assert_eq!(config["editor"]["theme"], "custom");
+}

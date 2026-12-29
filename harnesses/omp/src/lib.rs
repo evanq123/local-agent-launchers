@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use harness_core::auth::resolve_auth;
+use harness_core::auth::{resolve_auth, KEYLESS_PLACEHOLDER};
 use harness_core::cloud::CloudPolicy;
 use harness_core::config::{EndpointConfig, WorkspaceConfig};
 use harness_core::contract::{handle_common_subcommand, select_model, LaunchContext};
@@ -38,10 +38,18 @@ fn strip_provider(model_id: &str) -> &str {
         .unwrap_or(model_id.trim())
 }
 
+fn managed_default(role: Option<&Value>) -> bool {
+    role.is_none_or(|v| v.as_str().is_some_and(|s| s.starts_with("llm/") && !s.contains(',')))
+}
+
 pub fn native_selection(home: &Path) -> Option<String> {
     let text = fs::read_to_string(home.join("config.yml")).ok()?;
     let val: Value = serde_yaml_ng::from_str(&text).ok()?;
-    let raw = val.get("modelRoles")?.get("default")?.as_str()?;
+    let role = val.get("modelRoles")?.get("default")?;
+    if !managed_default(Some(role)) {
+        return None;
+    }
+    let raw = role.as_str()?;
     let bare = strip_provider(raw.strip_suffix(":off").unwrap_or(raw));
     (!bare.is_empty()).then(|| bare.to_string())
 }
@@ -89,6 +97,44 @@ fn model_selector(model: &ModelInfo) -> String {
     sel
 }
 
+fn read_profile(path: &Path) -> Result<Value> {
+    if path.is_symlink() {
+        return Err(Error::msg("OMP settings are linked. Use a separate LLM_HARNESS_HOME."));
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(e.into()),
+    };
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text)
+        .map_err(|_| Error::msg(format!("Invalid OMP YAML in {}. Settings unchanged.", path.display())))?;
+    serde_json::to_value(value).map_err(|_| Error::msg("Unsupported OMP YAML. Settings unchanged."))
+}
+
+fn check_provider(provider: &str, cloud: &CloudPolicy) -> Result<()> {
+    if provider == OMP_PROVIDER || cloud.allows(provider)
+        || cloud.allowed_native_ids(HARNESS_NAME).iter().any(|p| p.eq_ignore_ascii_case(provider))
+    {
+        return Ok(());
+    }
+    Err(Error::msg("OMP provider or role conflicts with the cloud policy. Allow trusted providers with --allow-cloud or use a separate LLM_HARNESS_HOME."))
+}
+
+fn check_role(role: &Value, cloud: &CloudPolicy, models: &[ModelInfo]) -> Result<()> {
+    let selectors = role.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(role));
+    for selector in selectors {
+        let value = selector.as_str().ok_or_else(|| Error::msg("Invalid OMP model role. Settings unchanged."))?;
+        for choice in value.split(',').map(str::trim) {
+            if let Some((provider, _)) = choice.split_once('/') {
+                check_provider(provider, cloud)?;
+            } else if !cloud.is_all_allowed() && !models.iter().any(|m| m.id == choice) {
+                return Err(Error::msg("Cannot verify an unqualified OMP role. Use a provider/model selector or a separate LLM_HARNESS_HOME."));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn configure(
     home: &Path,
     models: &[ModelInfo],
@@ -96,7 +142,18 @@ pub fn configure(
     endpoint: &EndpointConfig,
     cloud: &CloudPolicy,
 ) -> Result<()> {
-    ensure_private_dir(home)?;
+    configure_profile(home, models, selected, endpoint, cloud).map(|_| ())
+}
+
+// A native-only launch keeps its model catalogue byte-for-byte. It may receive
+// a gateway credential only when the managed route still points to this URL.
+fn configure_profile(
+    home: &Path,
+    models: &[ModelInfo],
+    selected: Option<&str>,
+    endpoint: &EndpointConfig,
+    cloud: &CloudPolicy,
+) -> Result<bool> {
     let mut entries = Vec::with_capacity(models.len());
     for m in models {
         let thinking = m.reasoning.as_ref().and_then(thinking_config);
@@ -121,55 +178,74 @@ pub fn configure(
         entries.push(entry);
     }
 
-    let mut models_doc = json!({
-        "providers": {
-            OMP_PROVIDER: {
-                "baseUrl": endpoint.normalized_base_url(),
-                "apiKey": "LLM_GATEWAY_API_KEY",
-                "api": "openai-completions",
-                "compat": {
-                    "supportsDeveloperRole": endpoint.compat.developer_role,
-                    "supportsReasoningEffort": true,
-                    "supportsUsageInStreaming": true,
-                    "reasoningDisableMode": "none-effort",
-                },
-                "models": entries,
-            }
+    let models_path = home.join("models.yml");
+    let mut models_doc = read_profile(&models_path)?;
+    let providers = models_doc.as_object_mut()
+        .and_then(|root| root.entry("providers").or_insert_with(|| json!({})).as_object_mut())
+        .ok_or_else(|| Error::msg("Invalid OMP models.yml or providers section. Settings unchanged."))?;
+    for (provider, entry) in providers.iter() {
+        check_provider(provider, cloud)?;
+        if !entry.is_object() {
+            return Err(Error::msg("Invalid provider settings. Settings unchanged."));
         }
+        if provider == OMP_PROVIDER && entry["apiKey"] != "LLM_GATEWAY_API_KEY" {
+            return Err(Error::msg("OMP already has a custom llm provider. Use a separate LLM_HARNESS_HOME."));
+        }
+    }
+    let mut local = json!({
+        "baseUrl": endpoint.normalized_base_url(),
+        "apiKey": "LLM_GATEWAY_API_KEY",
+        "api": "openai-completions",
+        "compat": {
+            "supportsDeveloperRole": endpoint.compat.developer_role,
+            "supportsReasoningEffort": true,
+            "supportsUsageInStreaming": true,
+            "reasoningDisableMode": "none-effort",
+        },
+        "models": entries,
     });
     if !endpoint.headers.is_empty() {
-        models_doc["providers"][OMP_PROVIDER]["headers"] = json!(endpoint.headers);
+        local["headers"] = json!(endpoint.headers);
     }
-    let models_yaml = serde_yaml_ng::to_string(&models_doc)
-        .map_err(|e| Error::msg(format!("Failed serializing OMP models.yml: {e}")))?;
-    atomic_write_str(&home.join("models.yml"), &models_yaml, 0o600)?;
+    let models_changed = !models.is_empty() && providers.get(OMP_PROVIDER) != Some(&local);
+    if models_changed {
+        providers.insert(OMP_PROVIDER.into(), local);
+    }
+    let gateway_matches = providers.get(OMP_PROVIDER)
+        .is_some_and(|p| p["baseUrl"] == endpoint.normalized_base_url());
 
     let cfg_path = home.join("config.yml");
-    let mut cfg: Value = if cfg_path.is_file() {
-        serde_yaml_ng::from_str(&fs::read_to_string(&cfg_path)?).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
+    let mut cfg = read_profile(&cfg_path)?;
+    let original_cfg = cfg.clone();
     let obj = cfg
         .as_object_mut()
         .ok_or_else(|| Error::msg("Invalid OMP config.yml"))?;
 
-    obj.insert("setupVersion".into(), json!(1));
-    obj.insert("startup".into(), json!({"checkUpdate": false}));
-    obj.insert("update".into(), json!({"auto": false}));
-    obj.insert("marketplace".into(), json!({"autoUpdate": "off"}));
-    obj.insert("usage".into(), json!({"refreshInterval": "off"}));
-    obj.insert("telemetry".into(), json!({"otlpExportEnabled": false}));
-    obj.insert("retry".into(), json!({"modelFallback": false}));
-    obj.insert("providers".into(), json!({"webKeyless": false}));
-    obj.insert(
-        "models".into(),
-        json!({
-            "offline": cloud.is_local_only(),
-            "noJudge": true,
-            "noSpotlight": true,
-        }),
-    );
+    // Managed switches are individual fields, not ownership of an entire section.
+    obj.entry("setupVersion").or_insert_with(|| json!(1));
+    for (section, key, value) in [
+        ("startup", "checkUpdate", json!(false)),
+        ("update", "auto", json!(false)),
+        ("marketplace", "autoUpdate", json!("off")),
+        ("usage", "refreshInterval", json!("off")),
+        ("telemetry", "otlpExportEnabled", json!(false)),
+        ("retry", "modelFallback", json!(false)),
+        ("providers", "webKeyless", json!(false)),
+        ("models", "offline", json!(cloud.is_local_only())),
+        ("models", "noJudge", json!(true)),
+        ("models", "noSpotlight", json!(true)),
+    ] {
+        let settings = obj.entry(section).or_insert_with(|| json!({})).as_object_mut()
+            .ok_or_else(|| Error::msg(format!("Invalid OMP {section} section. Settings unchanged.")))?;
+        settings.insert(key.into(), value);
+    }
+
+    if let Some(chains) = obj["retry"].get("fallbackChains") {
+        let chains = chains.as_object().ok_or_else(|| Error::msg("Invalid OMP retry.fallbackChains. Settings unchanged."))?;
+        for chain in chains.values() {
+            check_role(chain, cloud, models)?;
+        }
+    }
 
     let saved = native_selection(home);
     let chosen_model = selected
@@ -188,21 +264,28 @@ pub fn configure(
         .as_object_mut()
         .ok_or_else(|| Error::msg("Invalid modelRoles in OMP config.yml"))?;
 
-    if cloud.is_local_only() {
-        roles.retain(|_, v| {
-            v.as_str()
-                .map(|s| s.starts_with(&format!("{OMP_PROVIDER}/")))
-                .unwrap_or(false)
-        });
+    for role in roles.values() {
+        check_role(role, cloud, models)?;
     }
-    if let Some(m) = chosen_model.filter(|_| selected.is_some() || saved.is_none()) {
+    // An explicit CLI model is also passed in argv. Preserve an opted-in cloud
+    // default or a multi-model default instead of replacing it with our own.
+    let managed = managed_default(roles.get("default"));
+    if managed && let Some(m) = chosen_model.filter(|_| selected.is_some() || saved.is_none()) {
         roles.insert("default".into(), json!(model_selector(m)));
     }
 
+    let models_yaml = serde_yaml_ng::to_string(&models_doc)
+        .map_err(|e| Error::msg(format!("Failed serializing OMP models.yml: {e}")))?;
     let cfg_yaml = serde_yaml_ng::to_string(&cfg)
         .map_err(|e| Error::msg(format!("Failed serializing OMP config.yml: {e}")))?;
-    atomic_write_str(&cfg_path, &cfg_yaml, 0o600)?;
-    Ok(())
+    ensure_private_dir(home)?;
+    if models_changed {
+        atomic_write_str(&models_path, &models_yaml, 0o600)?;
+    }
+    if cfg != original_cfg {
+        atomic_write_str(&cfg_path, &cfg_yaml, 0o600)?;
+    }
+    Ok(gateway_matches)
 }
 
 pub fn build_env(
@@ -393,8 +476,6 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
     let home = ctx.paths.harness_home(HARNESS_NAME);
     let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME)?;
-    let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-
     let sub = ctx
         .flags
         .passthrough
@@ -406,7 +487,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         let env = build_env(
             &current_env(),
             &home,
-            auth.client_key(),
+            KEYLESS_PLACEHOLDER,
             &ctx.cloud,
             &ctx.paths,
         )?;
@@ -418,60 +499,62 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         ));
     }
 
-    if sub == "models" {
-        let models = ctx.discover(false)?.generation_models();
-        configure(&home, &models, None, &ctx.endpoint, &ctx.cloud)?;
-        let env = build_env(
-            &current_env(),
-            &home,
-            auth.client_key(),
-            &ctx.cloud,
-            &ctx.paths,
-        )?;
-        return exec_replace(&executable, &ctx.flags.passthrough, &env);
+    if let Some(provider) = harness_core::flags::parse_wrapper_flags(&ctx.flags.passthrough, false, true)?.provider {
+        check_provider(&provider, &ctx.cloud)?;
     }
 
-    let mut models = ctx.launch_inventory(true)?;
-    let explicit_bare = ctx.flags.model.as_deref().map(strip_provider);
-    let saved = native_selection(&home);
-    let selected = select_model(
-        &mut models,
-        saved.as_deref(),
-        explicit_bare,
-        ctx.flags.pick_model,
-        ctx.flags.allow_unknown_model,
-        &ctx.config.defaults,
-        &ctx.config.model_overrides,
-    )?;
-
-    let chosen = models.iter().find(|m| m.id == selected).cloned();
-    let resolved_eff = resolve_effort(
-        ctx.flags.effort.as_deref(),
-        chosen.as_ref().and_then(|m| m.reasoning.as_ref()),
-        &selected,
-    )?;
-
-    configure(&home, &models, Some(&selected), &ctx.endpoint, &ctx.cloud)?;
-
     let mut final_args = Vec::new();
-    if (ctx.flags.model.is_some() || ctx.flags.pick_model)
-        && let Some(ref m) = chosen {
+    let mut resolved_eff = None;
+    let use_native = ctx.flags.model.is_none() && !ctx.flags.pick_model
+        && !managed_default(read_profile(&home.join("config.yml"))?["modelRoles"].get("default"));
+    let gateway_matches = if sub == "models" {
+        let models = ctx.discover(false)?.generation_models();
+        configure_profile(&home, &models, None, &ctx.endpoint, &ctx.cloud)?
+    } else if use_native {
+        // OMP selects its own native, array or fallback default. Do not prompt
+        // for a local model, depend on gateway discovery or infer its effort.
+        resolved_eff = resolve_effort(ctx.flags.effort.as_deref(), None, "native OMP default")?;
+        configure_profile(&home, &[], None, &ctx.endpoint, &ctx.cloud)?
+    } else {
+        let mut models = ctx.launch_inventory(true)?;
+        let explicit_bare = ctx.flags.model.as_deref().map(strip_provider);
+        let saved = native_selection(&home);
+        let selected = select_model(
+            &mut models,
+            saved.as_deref(),
+            explicit_bare,
+            ctx.flags.pick_model,
+            ctx.flags.allow_unknown_model,
+            &ctx.config.defaults,
+            &ctx.config.model_overrides,
+        )?;
+
+        let chosen = models.iter().find(|m| m.id == selected);
+        resolved_eff = resolve_effort(
+            ctx.flags.effort.as_deref(),
+            chosen.and_then(|m| m.reasoning.as_ref()),
+            &selected,
+        )?;
+        if (ctx.flags.model.is_some() || ctx.flags.pick_model) && let Some(m) = chosen {
             final_args.push("--model".into());
             final_args.push(model_selector(m));
         }
+        configure_profile(&home, &models, Some(&selected), &ctx.endpoint, &ctx.cloud)?
+    };
     if let Some(ref eff) = resolved_eff {
         final_args.push("--thinking".into());
         final_args.push(to_thinking_tier(eff));
     }
-    if ctx.cloud.is_local_only() && !ctx.flags.passthrough.iter().any(|a| a == "--offline") {
+    if sub != "models" && ctx.cloud.is_local_only() && !ctx.flags.passthrough.iter().any(|a| a == "--offline") {
         final_args.push("--offline".into());
     }
     final_args.extend(ctx.flags.passthrough.iter().cloned());
 
+    let auth = gateway_matches.then(|| resolve_auth(&ctx.endpoint, &ctx.paths)).transpose()?;
     let env = build_env(
         &current_env(),
         &home,
-        auth.client_key(),
+        auth.as_ref().map_or(KEYLESS_PLACEHOLDER, |a| a.client_key()),
         &ctx.cloud,
         &ctx.paths,
     )?;

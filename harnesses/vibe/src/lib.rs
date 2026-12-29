@@ -72,6 +72,141 @@ fn thinking_levels(profile: Option<&ReasoningProfile>) -> (String, Vec<String>) 
     (def, levels)
 }
 
+fn profile_error() -> Error {
+    Error::msg("Invalid Vibe config.toml. Settings unchanged.")
+}
+
+fn policy_conflict() -> Error {
+    Error::msg(
+        "Saved Vibe providers or model preferences conflict with the launch policy. Allow trusted providers explicitly or use an isolated LLM_HARNESS_HOME.",
+    )
+}
+
+fn take_tables(doc: &mut DocumentMut, key: &str) -> Result<ArrayOfTables> {
+    // Native Vibe accepts both inline lists and arrays of tables.
+    match doc.remove(key) {
+        None => Ok(ArrayOfTables::new()),
+        Some(item) if item.as_array().is_some_and(Array::is_empty) => Ok(ArrayOfTables::new()),
+        Some(item) => item.into_array_of_tables().map_err(|_| profile_error()),
+    }
+}
+
+fn update_allowed_models(
+    doc: &mut DocumentMut,
+    generated: &[&str],
+    models: &[ModelInfo],
+    effective: Option<&str>,
+    cloud: &CloudPolicy,
+) -> Result<()> {
+    // Mark generated lists so a user list cannot silently turn into a managed
+    // list if the endpoint catalog later happens to contain those same names.
+    const MANAGED: &str = " # managed by llm-harnesses";
+    if let Some(item) = doc.get("allowed_models") {
+        let list = item.as_array().ok_or_else(profile_error)?;
+        let managed = list.decor().suffix().and_then(|s| s.as_str()) == Some(MANAGED)
+            && list
+                .iter()
+                .map(|v| v.as_str())
+                .eq(generated.iter().copied().map(Some));
+        if !managed {
+            if effective.is_some_and(|id| !list.iter().any(|v| v.as_str() == Some(id))) {
+                return Err(policy_conflict());
+            }
+            return Ok(());
+        }
+    }
+    if cloud.is_local_only() {
+        let mut allowed = Array::new();
+        for model in models {
+            allowed.push(model.id.as_str());
+        }
+        allowed.decor_mut().set_suffix(MANAGED);
+        doc["allowed_models"] = value(allowed);
+    } else {
+        doc.remove("allowed_models");
+    }
+    Ok(())
+}
+
+fn check_model_policy(
+    doc: &mut DocumentMut,
+    providers: &mut ArrayOfTables,
+    saved_models: &mut ArrayOfTables,
+    models: &[ModelInfo],
+    effective: Option<&str>,
+    cloud: &CloudPolicy,
+) -> Result<()> {
+    let mut owned = false;
+    for table in providers.iter() {
+        let name = table
+            .get("name")
+            .and_then(Item::as_str)
+            .ok_or_else(profile_error)?;
+        if name == VIBE_PROVIDER {
+            if owned
+                || table.get("api_key_env_var").and_then(Item::as_str) != Some("LLM_GATEWAY_API_KEY")
+            {
+                return Err(Error::msg(
+                    "Vibe already has a custom 'llm' provider. Use an isolated LLM_HARNESS_HOME.",
+                ));
+            }
+            owned = true;
+        } else if !cloud.allows(name) {
+            return Err(policy_conflict());
+        }
+    }
+
+    let mut generated = Vec::new();
+    let mut available: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    for table in saved_models.iter() {
+        let provider = table
+            .get("provider")
+            .and_then(Item::as_str)
+            .ok_or_else(profile_error)?;
+        let name = table
+            .get("alias")
+            .or_else(|| table.get("name"))
+            .and_then(Item::as_str)
+            .ok_or_else(profile_error)?;
+        if provider == VIBE_PROVIDER {
+            if !owned {
+                return Err(policy_conflict());
+            }
+            generated.push(name);
+        } else {
+            if !cloud.allows(provider) || available.contains(&name) {
+                return Err(policy_conflict());
+            }
+            available.push(name);
+        }
+    }
+
+    update_allowed_models(doc, &generated, models, effective, cloud)?;
+
+    if !cloud.allows("mistral") {
+        let util = doc
+            .entry("utility_models")
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(profile_error)?;
+        for (_, role) in util.iter() {
+            let id = role.as_str().ok_or_else(profile_error)?;
+            if id != "active" && !available.contains(&id) {
+                return Err(policy_conflict());
+            }
+        }
+        for role in ["title", "smart_approve", "prompt_suggestion"] {
+            if !util.contains_key(role) {
+                util.insert(role, value("active"));
+            }
+        }
+    }
+
+    providers.retain(|t| t.get("name").and_then(Item::as_str) != Some(VIBE_PROVIDER));
+    saved_models.retain(|t| t.get("provider").and_then(Item::as_str) != Some(VIBE_PROVIDER));
+    Ok(())
+}
+
 pub fn configure(
     home: &Path,
     models: &[ModelInfo],
@@ -83,15 +218,20 @@ pub fn configure(
     let cfg_path = home.join("config.toml");
 
     // Preserve user preferences in existing config.toml (e.g. enable_mcp, approval modes).
-    let mut doc: DocumentMut = if cfg_path.is_file() {
-        fs::read_to_string(&cfg_path)?
-            .parse::<DocumentMut>()
-            .unwrap_or_default()
-    } else {
-        DocumentMut::new()
+    if cfg_path.is_symlink() {
+        return Err(Error::msg(
+            "Vibe config.toml is a link. Use an isolated LLM_HARNESS_HOME.",
+        ));
+    }
+    let mut doc = match fs::read_to_string(&cfg_path) {
+        Ok(text) => text.parse::<DocumentMut>().map_err(|_| profile_error())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DocumentMut::new(),
+        Err(e) => return Err(e.into()),
     };
-
-    let saved = native_selection(home);
+    let saved = doc
+        .get("active_model")
+        .and_then(Item::as_str)
+        .map(str::to_owned);
     let effective = selected
         .map(|s| s.to_string())
         .or_else(|| saved.filter(|s| models.iter().any(|m| m.id == *s)))
@@ -104,50 +244,44 @@ pub fn configure(
         doc["active_model"] = value(eff.as_str());
     }
 
-    if cloud.is_local_only() {
-        let mut allowed_arr = Array::new();
-        for m in models {
-            allowed_arr.push(m.id.as_str());
-        }
-        doc["allowed_models"] = value(allowed_arr);
-
-        let mut util = Table::new();
-        util["title"] = value("active");
-        util["smart_approve"] = value("active");
-        util["prompt_suggestion"] = value("active");
-        doc["utility_models"] = Item::Table(util);
-    } else {
-        doc.remove("allowed_models");
-    }
+    let mut providers = take_tables(&mut doc, "providers")?;
+    let mut model_tables = take_tables(&mut doc, "models")?;
+    check_model_policy(
+        &mut doc,
+        &mut providers,
+        &mut model_tables,
+        models,
+        effective.as_deref(),
+        cloud,
+    )?;
 
     let allow_mistral_cloud = cloud.allows("mistral");
     doc["enable_model_catalog"] = value(allow_mistral_cloud);
     doc["enable_builtin_models"] = value(allow_mistral_cloud);
-    doc["enable_connectors"] = value(allow_mistral_cloud);
-    doc["experimental_enable_document_library_connector"] = value(allow_mistral_cloud);
-    doc["experimental_enable_mistral_mcp_connector"] = value(allow_mistral_cloud);
-    doc["experimental_enable_registry_skills"] = value(allow_mistral_cloud);
-    doc["experimental_enable_remote_plugins"] = value(allow_mistral_cloud);
+    // Provider opt-in must not itself enable remote tools or plugins.
+    if !allow_mistral_cloud {
+        for key in [
+            "enable_connectors",
+            "experimental_enable_document_library_connector",
+            "experimental_enable_mistral_mcp_connector",
+            "experimental_enable_registry_skills",
+            "experimental_enable_remote_plugins",
+        ] {
+            doc[key] = value(false);
+        }
+    }
 
     // Always keep vendor telemetry and update checks off.
     doc["enable_telemetry"] = value(false);
     doc["enable_otel"] = value(false);
     doc["enable_update_checks"] = value(false);
 
-    let mut exp = Table::new();
-    exp["enable"] = value(false);
-    doc["experiments"] = Item::Table(exp);
+    doc.entry("experiments")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(profile_error)?
+        .insert("enable", value(false));
 
-    let mut providers = ArrayOfTables::new();
-    if !cloud.is_local_only()
-        && let Some(existing) = doc.get("providers").and_then(|v| v.as_array_of_tables())
-    {
-        for tbl in existing.iter() {
-            if tbl.get("name").and_then(|v| v.as_str()) != Some(VIBE_PROVIDER) {
-                providers.push(tbl.clone());
-            }
-        }
-    }
     let mut prov = Table::new();
     prov["name"] = value(VIBE_PROVIDER);
     prov["api_base"] = value(endpoint.normalized_base_url());
@@ -164,16 +298,6 @@ pub fn configure(
     providers.push(prov);
     doc["providers"] = Item::ArrayOfTables(providers);
 
-    let mut model_tables = ArrayOfTables::new();
-    if !cloud.is_local_only()
-        && let Some(existing) = doc.get("models").and_then(|v| v.as_array_of_tables())
-    {
-        for tbl in existing.iter() {
-            if tbl.get("provider").and_then(|v| v.as_str()) != Some(VIBE_PROVIDER) {
-                model_tables.push(tbl.clone());
-            }
-        }
-    }
     for m in models {
         let (thinking, levels) = thinking_levels(m.reasoning.as_ref());
         let mut t = Table::new();
@@ -205,7 +329,7 @@ pub fn configure(
 
     let rendered = doc.to_string();
     // Validate serialized TOML round-trips cleanly.
-    let _: toml::Value = toml::from_str(&rendered)?;
+    let _: toml::Value = toml::from_str(&rendered).map_err(|_| profile_error())?;
     atomic_write_str(&cfg_path, &rendered, 0o600)?;
     Ok(cfg_path)
 }

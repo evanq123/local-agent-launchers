@@ -36,3 +36,20 @@ fn dsh_preserves_external_orca_hooks_and_writes_clean_managed_blocks() {
     assert!(!patch.contains("llmctl"));
     assert!(patch.contains("http://127.0.0.1:11434/v1"));
 }
+
+#[test]
+fn dsh_declines_a_conflicting_or_malformed_profile_before_editing_other_files() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let main = home.join("cordis.patch.yml");
+    let web = home.join("profiles/web/cordis.patch.yml");
+    fs::create_dir_all(web.parent().unwrap()).unwrap();
+    fs::write(&main, "- id: external\n").unwrap();
+    for profile in ["[", "# <<< llm-harnesses-managed-dsh-web <<<\n",
+        "- id: llm-pi-ai\n  config:\n    providers:\n      other: {}\n"] {
+        fs::write(&web, profile).unwrap();
+        assert!(configure(home, &[], None, None, &Default::default(), &Default::default()).is_err());
+        assert_eq!(fs::read_to_string(&main).unwrap(), "- id: external\n");
+        assert_eq!(fs::read_to_string(&web).unwrap(), profile);
+    }
+}

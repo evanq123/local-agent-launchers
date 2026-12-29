@@ -40,3 +40,110 @@ fn qwencode_applies_universal_timeouts_without_sparks_prefix_hack() {
     assert_eq!(gen_cfg["streamIdleTimeoutMs"], 0);
     assert_eq!(gen_cfg["reasoning"]["effort"], "high");
 }
+
+#[test]
+fn local_settings_keep_folder_trust_auth_policy_and_unrelated_preferences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let home = paths.harness_home("qwencode");
+    fs::create_dir_all(&home).unwrap();
+    let path = home.join("settings.json");
+    let original = serde_json::json!({
+        "security": {
+            "folderTrust": {"enabled": true},
+            "auth": {"enforcedType":"openai", "useExternal":false},
+            "other": "keep"
+        },
+        "privacy": {"other": "keep"},
+        "telemetry": {"enabled": true, "other":"keep"}
+    });
+    fs::write(&path, original.to_string()).unwrap();
+    configure(
+        &home,
+        &[],
+        None,
+        None,
+        &Default::default(),
+        &CloudPolicy::default(),
+        &paths,
+    )
+    .unwrap();
+    let mut result: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(result["security"]["auth"]["selectedType"], "openai");
+    result["security"]["auth"]
+        .as_object_mut()
+        .unwrap()
+        .remove("selectedType");
+    assert_eq!(result["security"], original["security"]);
+    assert_eq!(result["privacy"]["other"], "keep");
+    assert_eq!(result["telemetry"]["other"], "keep");
+    assert_eq!(result["telemetry"]["enabled"], false);
+}
+
+#[test]
+fn incompatible_policies_and_malformed_settings_fail_without_rewriting_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let home = paths.harness_home("qwencode");
+    fs::create_dir_all(&home).unwrap();
+    let path = home.join("settings.json");
+    for original in [
+        r#"{"security":{"auth":{"enforcedType":"qwen-oauth"}}}"#,
+        r#"{"security":{"auth":{"selectedType":"qwen-oauth"}}}"#,
+        r#"{"security":{"auth":{"useExternal":true}}}"#,
+        r#"{"security":{"auth":{"baseUrl":"https://old.example.com"}}}"#,
+        r#"{"security":{"auth":{"apiKey":"fake-test-value"}}}"#,
+        r#"{"security":{"auth":[]}}"#,
+        r#"{"security":false}"#,
+        r#"{"modelProviders":{"llm":[{"id":"custom"}]}}"#,
+        r#"{"providerProtocol":{"other":"openai"}}"#,
+        r#"{"telemetry":false}"#,
+        r#"{"security":"#,
+    ] {
+        fs::write(&path, original).unwrap();
+        assert!(
+            configure(
+                &home,
+                &[],
+                None,
+                None,
+                &Default::default(),
+                &CloudPolicy::default(),
+                &paths
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn providers_must_be_allowed_and_survive_a_policy_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let home = paths.harness_home("qwencode");
+    fs::create_dir_all(&home).unwrap();
+    let path = home.join("settings.json");
+    let original = serde_json::json!({
+        "modelProviders": {"anthropic": [{"id":"native"}]},
+        "providerProtocol": {"anthropic":"anthropic"}
+    });
+    fs::write(&path, original.to_string()).unwrap();
+    let launch =
+        |cloud: &CloudPolicy| configure(&home, &[], None, None, &Default::default(), cloud, &paths);
+    let allow = |id: &str| CloudPolicy::resolve(&Default::default(), None, &[id.into()]);
+    for id in ["none", "openai"] {
+        assert!(launch(&allow(id)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original.to_string());
+    }
+    launch(&allow("claude")).unwrap();
+    let after = fs::read_to_string(&path).unwrap();
+    let cfg: serde_json::Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(
+        cfg["modelProviders"]["anthropic"],
+        original["modelProviders"]["anthropic"]
+    );
+    assert_eq!(cfg["providerProtocol"]["anthropic"], "anthropic");
+    assert!(launch(&allow("none")).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), after);
+}
