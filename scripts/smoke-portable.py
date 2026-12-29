@@ -333,7 +333,7 @@ def run(args, root, url, ca):
     (conf / "local-ca.pem").write_bytes(ca)
     (conf / "ca-bundle.pem").write_bytes((root / "public.pem").read_bytes() + ca)
     (conf / "config.toml").write_text(
-        f'default_endpoint="local"\n[endpoints.local]\nbase_url="{url}/v1"\nauth={{mode="none"}}\n'
+        f'default_endpoint="local"\n[endpoints.local]\nbase_url="{url}/v1"\nmetadata="litellm"\nauth={{mode="none"}}\n'
     )
     nvm = root / "nvm"
     old_bin = nvm / "versions/node/v22.0.0/bin"

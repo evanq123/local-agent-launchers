@@ -583,12 +583,12 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     // A native cloud launch neither needs a local model listing nor a local credential.
-    let mut models = if is_cloud_launch { Vec::new() } else { ctx.launch_inventory(true)? };
+    let explicit_bare = parsed_spec.as_ref().map(|(_, m)| m.as_str());
+    let mut models = if is_cloud_launch { Vec::new() } else { ctx.launch_inventory_for(true, explicit_bare)? };
 
     let selected = if is_cloud_launch {
         ctx.flags.model.clone()
     } else {
-        let explicit_bare = parsed_spec.as_ref().map(|(_, m)| m.as_str());
         let saved = native_selection(&home);
         let sel = select_model(
             &mut models,

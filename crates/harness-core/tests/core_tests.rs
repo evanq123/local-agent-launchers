@@ -379,7 +379,8 @@ fn endpoint_exclusions_apply_to_cached_and_live_catalogs() {
         assert_eq!(catalog.models[0].id, "chat");
     }
     drop(server);
-    assert_eq!(discover(&ep, true).models.len(), 1);
+    assert!(discover_catalog(&ep, &auth, &ModelDefaults::default(), &[], &paths, true).is_err());
+    assert_eq!(discover(&ep, false).models.len(), 1);
     ep.compat.exclude_models.clear();
     assert_eq!(discover(&ep, false).models.len(), 3);
 
@@ -390,11 +391,11 @@ fn endpoint_exclusions_apply_to_cached_and_live_catalogs() {
     }).to_string()).unwrap();
     ep.catalog_file = Some(file.display().to_string());
     ep.compat.exclude_models = vec!["embed-v?".into()];
-    for refresh in [false, true] {
-        let catalog = discover(&ep, refresh);
-        assert_eq!(catalog.models.len(), 1);
-        assert_eq!(catalog.models[0].id, "published");
-    }
+    let catalog = discover(&ep, false);
+    assert_eq!(catalog.models.len(), 1);
+    assert_eq!(catalog.models[0].id, "published");
+    assert_eq!(catalog.source, Some("file"));
+    assert!(discover_catalog(&ep, &auth, &ModelDefaults::default(), &[], &paths, true).is_err());
 }
 
 #[test]
@@ -417,6 +418,7 @@ fn metadata_prefers_versioned_route_and_falls_back_for_missing_or_invalid_data()
         let tmp = tempfile::tempdir().unwrap();
         let paths = HarnessPaths::from_root(tmp.path());
         let ep = EndpointConfig {
+            metadata: harness_core::config::MetadataMode::Litellm,
             base_url: server.base_url(),
             auth: AuthConfig::None,
             ..Default::default()
@@ -472,6 +474,7 @@ fn endpoint_headers_reach_metadata_and_partition_discovery_cache() {
     let mut ep = EndpointConfig {
         base_url: server.base_url(),
         headers: BTreeMap::from([("X-Workload".into(), "interactive".into())]),
+        metadata: harness_core::config::MetadataMode::All,
         auth: AuthConfig::None,
         ..Default::default()
     };
@@ -620,6 +623,7 @@ fn hidden_routes_survive_refresh_for_exact_launch_only() {
     let mut ctx = LaunchContext {
         paths: HarnessPaths::from_root(tmp.path()),
         endpoint: EndpointConfig {
+            metadata: harness_core::config::MetadataMode::Litellm,
             base_url: server.base_url(),
             auth: AuthConfig::None,
             ..Default::default()
@@ -656,7 +660,8 @@ fn hidden_routes_survive_refresh_for_exact_launch_only() {
         assert!(select_model(&mut hidden, Some("alias"), None, true, false, &ctx.config.defaults, &[]).is_err());
     }
     drop(server);
-    assert_eq!(ctx.discover(true).unwrap().models.len(), 2);
+    assert!(ctx.discover(true).is_err());
+    assert_eq!(ctx.discover(false).unwrap().models.len(), 2);
     assert_eq!(ctx.launch_inventory(false).unwrap().len(), 5);
     ctx.endpoint.headers.insert("X-Scope".into(), "other".into());
     assert!(!ctx.launch_inventory(false).unwrap().iter().any(|m| m.id == "alias"));

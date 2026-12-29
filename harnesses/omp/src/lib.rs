@@ -516,8 +516,8 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         resolved_eff = resolve_effort(ctx.flags.effort.as_deref(), None, "native OMP default")?;
         configure_profile(&home, &[], None, &ctx.endpoint, &ctx.cloud)?
     } else {
-        let mut models = ctx.launch_inventory(true)?;
         let explicit_bare = ctx.flags.model.as_deref().map(strip_provider);
+        let mut models = ctx.launch_inventory_for(true, explicit_bare)?;
         let saved = native_selection(&home);
         let selected = select_model(
             &mut models,

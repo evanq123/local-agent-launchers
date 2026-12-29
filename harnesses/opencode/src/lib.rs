@@ -131,6 +131,7 @@ pub fn build_env(
         env.insert("OPENCODE_AUTH_CONTENT".into(), "{}".into());
     }
     env.remove("LLM_PICKED_MODEL");
+    env.remove("OPENCODE_HARNESS_MANUAL_MODEL");
     env.insert("LLM_GATEWAY_API_KEY".into(), api_key.to_string());
     env.insert("OPENCODE_HARNESS_ENDPOINT_NAME".into(), endpoint.name.clone());
     // The plugin launches a separate catalog command. Keep it on the selected endpoint.
@@ -443,11 +444,13 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
         .filter(|id| !id.is_empty());
 
     if ctx.flags.pick_model || ctx.flags.model.is_some() {
-        let mut models = ctx.launch_inventory(true)?;
-        if !ctx.flags.pick_model && let Some(raw) = ctx.flags.model.as_deref() {
-            let id = raw.strip_prefix("llm/").unwrap_or(raw).split('#').next().unwrap();
+        let explicit = ctx.flags.model.as_deref()
+            .filter(|_| !ctx.flags.pick_model)
+            .map(|raw| raw.strip_prefix("llm/").unwrap_or(raw).split('#').next().unwrap());
+        let mut models = ctx.launch_inventory_for(true, explicit)?;
+        if let Some(id) = explicit {
             harness_core::contract::retain_launch_models(&mut models, Some(id))?;
-            if models.iter().any(|m| m.id == id && !m.listed()) {
+            if ctx.flags.allow_unknown_model || models.iter().any(|m| m.id == id && !m.listed()) {
                 picked_env = Some(id.to_owned());
             }
         }
@@ -527,6 +530,9 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
         Some(&inline),
     )?;
     env.insert("OPENCODE_HARNESS_UMBRELLA".into(), umbrella.to_string());
+    if ctx.flags.model.is_some() && ctx.flags.allow_unknown_model && !ctx.flags.pick_model {
+        env.insert("OPENCODE_HARNESS_MANUAL_MODEL".into(), "true".into());
+    }
     if let Some(p) = picked_env {
         env.insert("LLM_PICKED_MODEL".into(), p);
     }

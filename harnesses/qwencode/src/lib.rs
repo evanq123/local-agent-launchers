@@ -367,16 +367,16 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let force_refresh = !ctx.flags.passthrough.iter().any(|a| a == "--list-models");
-    let mut models = if force_refresh {
-        ctx.launch_inventory(true)?
-    } else {
-        ctx.discover(false)?.generation_models()
-    };
     let explicit_clean = ctx
         .flags
         .model
         .as_deref()
         .map(|m| m.strip_suffix("(openai)").unwrap_or(m));
+    let mut models = if force_refresh {
+        ctx.launch_inventory_for(true, explicit_clean)?
+    } else {
+        ctx.discover(false)?.generation_models()
+    };
     let saved = native_selection(&home);
     let selected = if force_refresh {
         select_model(

@@ -1,4 +1,4 @@
-//! Endpoint profiles, model capability overrides, and workspace configuration.
+//! Endpoint profiles, model capability overrides, and launcher configuration.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,6 +45,18 @@ pub enum ReasoningTransport {
     OpenaiEffort,
     ChatTemplateKwargs,
     None,
+}
+
+/// Extra discovery requests beyond the standard model list. Only query services
+/// explicitly enabled for this endpoint, as requests can include credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataMode {
+    #[default]
+    None,
+    Litellm,
+    LlamaCpp,
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -108,6 +120,8 @@ pub struct EndpointConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub catalog_file: Option<String>,
+    #[serde(default)]
+    pub metadata: MetadataMode,
     #[serde(default = "default_discovery_timeout")]
     pub discovery_timeout_secs: u64,
     #[serde(default = "default_generation_timeout")]
@@ -148,6 +162,7 @@ impl Default for EndpointConfig {
             auth: AuthConfig::Auto,
             headers: BTreeMap::new(),
             catalog_file: None,
+            metadata: MetadataMode::None,
             discovery_timeout_secs: default_discovery_timeout(),
             generation_timeout_secs: default_generation_timeout(),
             disable_client_timeouts: true,
@@ -345,51 +360,13 @@ impl Default for WorkspaceConfig {
     }
 }
 
-/// Legacy `config/gateway.local.json` reader for seamless migration.
-#[derive(Debug, Deserialize)]
-struct LegacyGatewayJson {
-    gateway_url: Option<String>,
-    catalog_file: Option<String>,
-    client_key_file: Option<String>,
-    discovery_timeout: Option<u64>,
-    generation_timeout_seconds: Option<u64>,
-}
-
 impl WorkspaceConfig {
     pub fn load(paths: &HarnessPaths) -> Result<Self> {
         let mut cfg = if paths.config_file().is_file() {
             let text = fs::read_to_string(paths.config_file())?;
             toml::from_str::<WorkspaceConfig>(&text)?
         } else {
-            let mut default_cfg = Self::default();
-            // Seamless backward compatibility with legacy gateway.local.json if present.
-            if let Some(ref legacy_root) = paths.legacy_root {
-                let legacy_file = legacy_root.join("config/gateway.local.json");
-                if legacy_file.is_file()
-                    && let Ok(text) = fs::read_to_string(&legacy_file)
-                        && let Ok(legacy) = serde_json::from_str::<LegacyGatewayJson>(&text) {
-                            let ep = default_cfg
-                                .endpoints
-                                .entry("local".to_string())
-                                .or_default();
-                            if let Some(url) = legacy.gateway_url {
-                                ep.base_url = url;
-                            }
-                            if let Some(cat) = legacy.catalog_file.filter(|s| !s.trim().is_empty()) {
-                                ep.catalog_file = Some(cat);
-                            }
-                            if let Some(key) = legacy.client_key_file.filter(|s| !s.trim().is_empty()) {
-                                ep.auth = AuthConfig::File { path: key };
-                            }
-                            if let Some(t) = legacy.discovery_timeout {
-                                ep.discovery_timeout_secs = t;
-                            }
-                            if let Some(t) = legacy.generation_timeout_seconds {
-                                ep.generation_timeout_secs = t;
-                            }
-                        }
-            }
-            default_cfg
+            Self::default()
         };
 
         if paths.model_overrides_file().is_file() {
@@ -471,6 +448,7 @@ impl WorkspaceConfig {
         let url_changed = configured_url != ep.normalized_base_url();
         if url_changed {
             ep.headers.clear();
+            ep.metadata = MetadataMode::None;
             ep.anthropic_base_url = None;
             ep.catalog_file = None;
         }
@@ -534,7 +512,7 @@ impl WorkspaceConfig {
 
     pub fn sample_toml() -> &'static str {
         r#"# llm-harnesses configuration
-# Default behavior: local-only endpoints, telemetry disabled, all cloud providers off.
+# The default profile points to a local endpoint and requests telemetry opt-outs.
 
 default_endpoint = "local"
 
@@ -546,7 +524,10 @@ known_max_output_tokens = 65536
 [endpoints.local]
 base_url = "http://127.0.0.1:4000/v1"
 wire_api = "responses"  # current Codex requires Responses
-# If the gateway serves Messages under a separate prefix, set its root here:
+# Optional metadata requests send the same credentials as /models.
+# Set "litellm" for /model/info, "llamacpp" for /props or "all" for both.
+metadata = "none"
+# For a separate Messages prefix, set its trusted root here.
 # anthropic_base_url = "http://127.0.0.1:4000/anthropic"
 # headers = { X-Workload = "interactive" }  # nonsecret values only, use auth for keys
 # compat.exclude_models = ["*embed*", "*rerank*"]  # optional model ID globs
@@ -554,7 +535,8 @@ wire_api = "responses"  # current Codex requires Responses
 # Bind other profiles with env/file. For a URL override, use --api-key-env VAR to opt in.
 # auth = { mode = "none" }
 # auth = { mode = "env", var = "LLM_GATEWAY_API_KEY" }
-# auth = { mode = "file", path = "~/.config/llm-harnesses/gateway-key" }
+# Relative key and catalog paths resolve from the configuration directory.
+# auth = { mode = "file", path = "gateway-key" }
 
 [endpoints.ollama]
 base_url = "http://127.0.0.1:11434/v1"

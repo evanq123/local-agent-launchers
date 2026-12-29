@@ -15,14 +15,18 @@ known_max_output_tokens = 65536
 [endpoints.local]
 base_url = "http://127.0.0.1:4000/v1"
 wire_api = "responses"  # current Codex requires Responses
-# If the gateway serves Messages under a separate prefix, set its root here:
+# Optional metadata requests send the same credentials as /models.
+# Set "litellm" for /model/info, "llamacpp" for /props or "all" for both.
+metadata = "none"
+# For a separate Messages prefix, set its trusted root here.
 # anthropic_base_url = "http://127.0.0.1:4000/anthropic"
 # headers = { X-Workload = "interactive" }  # nonsecret values only, use auth for keys
 # compat.exclude_models = ["*embed*", "*rerank*"]  # optional model ID globs
-# auth = { mode = "auto" }  # checks LLM_GATEWAY_API_KEY, key file, then keyless
+# auth = { mode = "auto" }  # automatic keys apply only to the configured default endpoint
 # auth = { mode = "none" }
 # auth = { mode = "env", var = "LLM_GATEWAY_API_KEY" }
-# auth = { mode = "file", path = "~/.config/llm-harnesses/gateway-key" }
+# Relative key and catalog paths resolve from the configuration directory.
+# auth = { mode = "file", path = "gateway-key" }
 # catalog_file = ""         # optional pre-published catalog.json (used only when URL matches)
 
 [endpoints.ollama]
@@ -38,7 +42,7 @@ base_url = "http://127.0.0.1:8000/v1"
 auth = { mode = "none" }
 
 # Cloud providers are OFF by default everywhere.
-# Telemetry opt-outs ALWAYS remain enabled regardless of cloud opt-in.
+# Launchers request telemetry opt-outs even when cloud providers are enabled.
 [cloud]
 mode = "none"          # "none" | "allowlist" | "all"
 providers = []         # e.g. ["openai", "anthropic", "gemini", "openrouter", "xai"]

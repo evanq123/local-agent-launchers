@@ -24,14 +24,14 @@ fn catalog(root: &Path, harness: &str) -> Command {
 }
 
 fn check(cmd: &mut Command, server: &FixtureServer, bearer: Option<&str>) {
-    let start = server.requests().len();
+    let start = server.all_requests().len();
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let requests = server.requests();
+    let requests = server.all_requests();
     assert!(requests.len() > start);
     for req in &requests[start..] {
         assert_eq!(req.headers.get("authorization").map(String::as_str), bearer);

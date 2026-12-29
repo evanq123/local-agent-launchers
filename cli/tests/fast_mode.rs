@@ -7,9 +7,11 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn run(root: &Path, harness: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_llm-harnesses"))
-        .env_clear()
-        .env("LLM_HARNESS_HOME", root)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_llm-harnesses"));
+    cmd.env_clear();
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    cmd.env("LLM_HARNESS_HOME", root)
         .env("LLM_HARNESS_NODE", root.join("missing-node"))
         .arg(harness)
         .args(args)
@@ -79,7 +81,7 @@ fn only_supported_pickers_emit_an_explicit_boolean_opt_in() {
         }
         assert!(payload.get("fast_mode").is_none());
     }
-    assert!(server.requests().is_empty());
+    assert!(server.all_requests().is_empty());
 }
 
 #[test]

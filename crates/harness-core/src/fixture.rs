@@ -29,6 +29,7 @@ pub struct FixtureConfig {
     pub anthropic_read_marker: Option<String>,
     /// Optional extra models advertised on GET /v1/models.
     pub models_payload: Option<Value>,
+    pub models_status: u16,
     pub metadata: BTreeMap<String, Value>,
 }
 
@@ -40,6 +41,7 @@ impl FixtureConfig {
             anthropic_read_file: None,
             anthropic_read_marker: None,
             models_payload: None,
+            models_status: 200,
             metadata: BTreeMap::new(),
         }
     }
@@ -101,7 +103,12 @@ impl FixtureServer {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    /// Discovery alone must not satisfy an installer smoke test.
     pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.all_requests().into_iter().filter(|r| r.path != "/v1/models").collect()
+    }
+
+    pub fn all_requests(&self) -> Vec<RecordedRequest> {
         self.recorded.lock().unwrap().clone()
     }
 
@@ -188,6 +195,9 @@ fn handle_connection(
     }
 
     if method == "GET" && path == "/v1/models" {
+        recorded.lock().unwrap().push(RecordedRequest {
+            method, path, headers, body,
+        });
         let payload = cfg.models_payload.clone().unwrap_or_else(|| {
             json!({
                 "object": "list",
@@ -200,7 +210,7 @@ fn handle_connection(
                 }]
             })
         });
-        write_json_response(&mut stream, 200, &payload)?;
+        write_json_response(&mut stream, cfg.models_status, &payload)?;
         return Ok(());
     }
 

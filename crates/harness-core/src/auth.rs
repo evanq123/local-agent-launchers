@@ -29,7 +29,7 @@ pub(crate) fn gateway_scope(harness: &str, endpoint: &EndpointConfig) -> String 
     format!("{:x}", hash.finalize())
 }
 
-/// Never forward ambient gateway credentials to a second destination. A named
+/// Never forward ambient endpoint credentials to a second destination. A named
 /// credential in the selected profile or an explicit command-line choice is
 /// independent of the default endpoint's automatic lookup.
 pub(crate) fn scoped_auth(
@@ -141,23 +141,14 @@ pub fn resolve_auth(endpoint: &EndpointConfig, paths: &HarnessPaths) -> Result<R
                     });
                 }
             }
-            // 3. Optional legacy workspace key file if LLM_HARNESSES_ROOT is set
-            if let Some(ref legacy) = paths.legacy_root {
-                let candidate = legacy.join(".runtime/credentials/gateway/client-key");
-                if candidate.is_file() {
-                    return Ok(ResolvedAuth {
-                        bearer_token: Some(read_secret_file(&candidate)?),
-                    });
-                }
-            }
-            // 4. Optional standard config dir key file
+            // 3. Optional standard config dir key file
             let default_file = paths.config_dir.join("gateway-key");
             if default_file.is_file() {
                 return Ok(ResolvedAuth {
                     bearer_token: Some(read_secret_file(&default_file)?),
                 });
             }
-            // 5. Keyless local server (Ollama, llama.cpp, vLLM, LM Studio, etc.)
+            // 4. Keyless local server (Ollama, llama.cpp, vLLM, LM Studio, etc.)
             Ok(ResolvedAuth { bearer_token: None })
         }
     }

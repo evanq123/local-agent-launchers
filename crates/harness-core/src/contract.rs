@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::auth::resolve_auth;
 use crate::cloud::CloudPolicy;
 use crate::config::{EndpointConfig, WorkspaceConfig};
-use crate::discovery::{discover_catalog, discover_inventory, Catalog, ModelInfo};
+use crate::discovery::{discover_catalog, discover_inventory, Catalog, InventoryRequest, ModelInfo};
 use crate::flags::WrapperFlags;
 use crate::installer::{current_binary, current_receipt, rollback};
 use crate::paths::HarnessPaths;
@@ -200,7 +200,36 @@ impl LaunchContext {
     /// For selection only. Pass through select_model or retain_launch_models
     /// before writing provider settings. Listings always use discover().
     pub fn launch_inventory(&self, force_refresh: bool) -> Result<Vec<ModelInfo>> {
-        Ok(self.inventory(force_refresh)?.models)
+        self.launch_inventory_for(force_refresh, self.flags.model.as_deref())
+    }
+
+    /// Some clients use a native provider prefix or a model/effort tuple.
+    /// Test the actual endpoint ID, never the formatted native argument.
+    pub fn launch_inventory_for(&self, refresh: bool, explicit: Option<&str>) -> Result<Vec<ModelInfo>> {
+        Ok(self.launch_catalog(refresh, explicit)?.models)
+    }
+
+    fn launch_catalog(&self, refresh: bool, explicit: Option<&str>) -> Result<Catalog> {
+        let manual = explicit.filter(|_| self.flags.allow_unknown_model && !self.flags.pick_model);
+        if let Some(id) = explicit {
+            if id.is_empty() || id.trim() != id || id.chars().any(char::is_control) {
+                return Err(Error::msg("Expected a non-empty model ID without control characters."));
+            }
+            if self.endpoint.compat.exclude_models.iter().any(|pattern| crate::config::glob_match(pattern, id)) {
+                return Err(Error::msg("The selected model is excluded by this endpoint's policy."));
+            }
+        }
+        let mut catalog = self.inventory(InventoryRequest::Launch { refresh, manual })?;
+        if let Some(id) = manual {
+            // Filtering out a known disabled model must not turn it into an unknown one.
+            if catalog.models.iter().any(|m| m.id == id && !m.is_available_generation()) {
+                return Err(Error::msg("The requested model is unavailable for generation."));
+            }
+            if !self.flags.fast && !catalog.models.iter().any(|m| m.id == id) {
+                catalog.models.push(ModelInfo::synthetic(id, &self.config.defaults, &self.config.model_overrides));
+            }
+        }
+        Ok(catalog)
     }
 
     /// Resolve both terminal and ACP controls before mutating the client's
@@ -244,7 +273,7 @@ impl LaunchContext {
         Ok((selected, effort))
     }
 
-    fn inventory(&self, force_refresh: bool) -> Result<Catalog> {
+    fn inventory(&self, request: InventoryRequest<'_>) -> Result<Catalog> {
         let auth = resolve_auth(&self.endpoint, &self.paths)?;
         discover_inventory(
             &self.endpoint,
@@ -252,7 +281,7 @@ impl LaunchContext {
             &self.config.defaults,
             &self.config.model_overrides,
             &self.paths,
-            force_refresh,
+            request,
         )
     }
 
@@ -294,10 +323,13 @@ pub fn handle_common_subcommand(
         }
         // Embedded routers need the current exact route across a refresh.
         // Never write this launch-specific response into the public catalog.
-        "--router-catalog" if args.len() >= 2 => {
-            let ctx = LaunchContext::load(harness, &[], false, false)?;
-            let mut cat = ctx.inventory(args.get(2).is_some_and(|a| a == "--refresh"))?;
-            cat.models.retain(|m| m.listed() || m.id == args[1]);
+        "--router-catalog" => {
+            let selected = args.get(1).map(String::as_str);
+            let options = args.get(2..).unwrap_or_default();
+            let ctx = LaunchContext::load(harness, options, false, false)?;
+            let refresh = selected.is_none() || options.iter().any(|a| a == "--refresh");
+            let mut cat = ctx.launch_catalog(refresh, selected)?;
+            cat.models.retain(|m| m.listed() || Some(m.id.as_str()) == selected);
             println!("{}", serde_json::to_string(&cat)?);
             Ok(Some(0))
         }

@@ -22,28 +22,14 @@ pub struct HarnessPaths {
     /// When true (tests or explicit `LLM_HARNESS_HOME`), keep every harness home
     /// strictly inside `data_dir/homes/<harness>`.
     pub isolated_homes: bool,
-    /// Optional legacy checkout root if `LLM_HARNESSES_ROOT` is set.
-    pub legacy_root: Option<PathBuf>,
 }
 
 impl HarnessPaths {
     pub fn resolve() -> Self {
-        let legacy_root = std::env::var("LLM_HARNESSES_ROOT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| expand_tilde(v.trim()));
-
         if let Ok(home) = std::env::var("LLM_HARNESS_HOME") {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
-                let base = expand_tilde(trimmed);
-                return Self {
-                    config_dir: base.join("config"),
-                    data_dir: base.join("data"),
-                    cache_dir: base.join("cache"),
-                    isolated_homes: true,
-                    legacy_root,
-                };
+                return Self::from_root(expand_tilde(trimmed));
             }
         }
 
@@ -53,7 +39,6 @@ impl HarnessPaths {
                 data_dir: proj.data_local_dir().to_path_buf(),
                 cache_dir: proj.cache_dir().to_path_buf(),
                 isolated_homes: false,
-                legacy_root,
             };
         }
 
@@ -63,7 +48,6 @@ impl HarnessPaths {
             data_dir: fallback.join("data"),
             cache_dir: fallback.join("cache"),
             isolated_homes: false,
-            legacy_root,
         }
     }
 
@@ -74,7 +58,6 @@ impl HarnessPaths {
             data_dir: base.join("data"),
             cache_dir: base.join("cache"),
             isolated_homes: true,
-            legacy_root: None,
         }
     }
 
@@ -183,16 +166,11 @@ impl HarnessPaths {
             .join(format!("{sanitized}.json"))
     }
 
+    /// Relative files always resolve from the active configuration directory.
     pub fn resolve_path(&self, raw: &str) -> PathBuf {
         let expanded = expand_tilde(raw);
         if expanded.is_absolute() {
             return expanded;
-        }
-        if let Some(ref legacy) = self.legacy_root {
-            let candidate = legacy.join(&expanded);
-            if candidate.exists() {
-                return candidate;
-            }
         }
         self.config_dir.join(expanded)
     }

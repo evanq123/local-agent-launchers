@@ -36,7 +36,7 @@ find "$OLD/data" \( -name pyvenv.cfg -o -name receipt.json -o -name state.json -
 find "$OLD"/config "$OLD"/data -type f \( -name '*.toml' -o -name '*.json' -o -name '*.yaml' -o -name '*.yml' -o -name '*.pth' -o -path '*/bin/*' \) -exec grep -IlF -- "$OLD" {} +
 ```
 
-Also check for absolute references to the **release directory** itself in wrapper scripts, plugin paths, interpreter shebangs and launcher environment settings. Review endpoint `catalog_file`, `auth.path`, cloud `key_file`, `LLM_GATEWAY_KEY_FILE`, `LLM_HARNESSES_ROOT`, `LLM_CATALOG_FILE`, `ORCA_MODEL_CATALOG_FILE` and `OPENCLAUDE_PLUGINS`. Keep independent credential files in stable private storage, with directories mode 0700 and files 0600. Preserve existing keychain references. A relative config path normally resolves from `config/`, with a legacy-root lookup when enabled.
+Also check for absolute references to the **release directory** itself in wrapper scripts, plugin paths, interpreter shebangs and launcher environment settings. Review endpoint `catalog_file`, `auth.path`, cloud `key_file`, `LLM_GATEWAY_KEY_FILE`, `LLM_CATALOG_FILE`, `ORCA_MODEL_CATALOG_FILE` and `OPENCLAUDE_PLUGINS`. Keep independent credential files in stable private storage, with directories mode 0700 and files 0600. Preserve existing keychain references. Relative credential and catalog paths resolve from `config/`. The launcher no longer searches a development checkout.
 
 ### 2. Copy once, leave the source intact
 

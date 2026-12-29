@@ -453,8 +453,6 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.launch_inventory(true)?;
-
     let explicit_clean: Option<String> = ctx.flags.model.as_deref().map(|raw| {
         if raw.starts_with('[')
             && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw)
@@ -465,6 +463,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         raw.to_string()
     });
 
+    let mut models = ctx.launch_inventory_for(true, explicit_clean.as_deref())?;
     let saved = native_selection(&home);
     let selected = select_model(
         &mut models,

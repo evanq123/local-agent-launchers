@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::auth::ResolvedAuth;
-use crate::config::{EndpointConfig, ModelDefaults, ModelOverrideRule};
+use crate::config::{EndpointConfig, MetadataMode, ModelDefaults, ModelOverrideRule};
 use crate::http_client::get_json_with_headers;
 use crate::paths::HarnessPaths;
 use crate::platform::{FileLock, write_json_pretty};
@@ -124,6 +124,9 @@ pub struct Catalog {
     pub gateway_url: String,
     #[serde(default = "default_ready")]
     pub gateway_status: String,
+    /// Assigned on read so a persisted response cannot claim to be live.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     #[serde(default)]
     pub models: Vec<ModelInfo>,
 }
@@ -269,6 +272,7 @@ fn cache_inventory(endpoint: &EndpointConfig, paths: &HarnessPaths, catalog: &Ca
         updated_at: catalog.updated_at,
         gateway_url: catalog.gateway_url.clone(),
         gateway_status: catalog.gateway_status.clone(),
+        source: None,
         models: hidden,
     };
     write_json_pretty(&lookup, &part, 0o600)?;
@@ -284,9 +288,24 @@ pub fn discover_catalog(
     paths: &HarnessPaths,
     force_refresh: bool,
 ) -> Result<Catalog> {
-    let mut catalog = discover_inventory(endpoint, auth, defaults, overrides, paths, force_refresh)?;
+    let req = if force_refresh { InventoryRequest::Refresh } else { InventoryRequest::Browse };
+    let mut catalog = discover_inventory(endpoint, auth, defaults, overrides, paths, req)?;
+    if let Some(source @ ("cache" | "file")) = catalog.source
+        && catalog.gateway_status == "ready"
+    {
+        catalog.gateway_status = if source == "cache" { "cached" } else { "published" }.into();
+    }
     catalog.models.retain(ModelInfo::listed);
     Ok(catalog)
+}
+
+/// A refresh is a live check. Browsing may use a snapshot. Only an explicit
+/// launch can supply a model when the service lacks a model listing route.
+#[derive(Clone, Copy)]
+pub(crate) enum InventoryRequest<'a> {
+    Browse,
+    Refresh,
+    Launch { refresh: bool, manual: Option<&'a str> },
 }
 
 pub(crate) fn discover_inventory(
@@ -295,7 +314,7 @@ pub(crate) fn discover_inventory(
     defaults: &ModelDefaults,
     overrides: &[ModelOverrideRule],
     paths: &HarnessPaths,
-    force_refresh: bool,
+    request: InventoryRequest<'_>,
 ) -> Result<Catalog> {
     let url = endpoint.normalized_base_url();
     // The published file can itself be our public projection. In that case
@@ -329,6 +348,7 @@ pub(crate) fn discover_inventory(
     let mut cached = published.or(local);
     if let Some(catalog) = &mut cached {
         catalog.validate_fast_modes();
+        catalog.source = Some(if has_published { "file" } else { "cache" });
     }
 
     // Keep the cache complete so changing filters also works offline.
@@ -340,7 +360,9 @@ pub(crate) fn discover_inventory(
         });
         catalog
     };
-    if !force_refresh && let Some(catalog) = cached {
+    if matches!(request, InventoryRequest::Browse | InventoryRequest::Launch { refresh: false, .. })
+        && let Some(catalog) = cached
+    {
         return Ok(filtered(catalog));
     }
 
@@ -358,17 +380,64 @@ pub(crate) fn discover_inventory(
     let timeout = endpoint.discovery_timeout_secs;
     let get = |path: &str, seconds| get_json_with_headers(path, bearer, seconds, &endpoint.headers);
 
-    let live_result = (|| -> Result<Catalog> {
-        let listing = get(&format!("{url}/models"), timeout)?;
-        let rows = listing
-            .get("data")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| Error::msg("Endpoint /models returned an invalid payload (expected data array)"))?;
+    let listing = match get(&format!("{url}/models"), timeout) {
+        Ok(value) => value,
+        Err(failure) => {
+            let status = failure.status;
+            if let Some(code @ (404 | 405 | 501)) = status {
+                if let InventoryRequest::Launch { manual, .. } = request {
+                    // A known inventory still constrains model availability. A published file
+                    // can supply discovery for a service which only implements inference.
+                    if (has_published || manual.is_some()) && let Some(cat) = cached {
+                        return Ok(filtered(cat));
+                    }
+                    if let Some(id) = manual {
+                        // Never cache synthetic models or infer premium capabilities.
+                        return Ok(Catalog {
+                            updated_at: 0.0,
+                            gateway_url: url,
+                            gateway_status: "unverified".into(),
+                            source: Some("explicit"),
+                            models: vec![ModelInfo::synthetic(id, defaults, overrides)],
+                        });
+                    }
+                }
+                return Err(Error::msg(format!(
+                    "Model discovery is unsupported (HTTP {code}). Check the API prefix, configure a catalog, or launch with --model ID --allow-unknown-model."
+                )));
+            }
+            let detail = match status {
+                Some(401) => "Authentication failed (HTTP 401). Check the endpoint credential.".to_owned(),
+                Some(403) => "Access denied (HTTP 403). Check model-list permissions.".to_owned(),
+                Some(code) => format!("Model listing failed (HTTP {code})."),
+                None => failure.error.to_string(),
+            };
+            let hint = if cached.is_some() { " Use the catalog command without --refresh to browse the saved list." } else { "" };
+            return Err(Error::msg(format!("Cannot discover models. {detail}{hint}")));
+        }
+    };
+    let rows = listing
+        .get("data")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| Error::msg("Endpoint /models returned an invalid payload (expected data array)"))?;
 
-        let root_base = url.strip_suffix("/v1").unwrap_or(&url);
+    if rows.iter().any(|row| row.get("id").and_then(Value::as_str)
+        .is_none_or(|id| id.trim().is_empty() || id.chars().any(char::is_control)))
+    {
+        return Err(Error::msg("Endpoint /models returned an invalid payload (expected model IDs)"));
+    }
+    if let InventoryRequest::Launch { manual: Some(id), .. } = request
+        && !rows.iter().any(|row| row["id"].as_str() == Some(id))
+        && cached.as_ref().is_some_and(|cat| cat.models.iter().any(|m| m.id == id && !m.is_available_generation()))
+    {
+        return Err(Error::msg("The requested model is unavailable for generation."));
+    }
 
-        // Best-effort optional enrichers (LiteLLM /model/info, llama.cpp /props).
-        let mut litellm_info: BTreeMap<String, Value> = BTreeMap::new();
+    let root_base = url.strip_suffix("/v1").unwrap_or(&url);
+
+    // Best-effort optional enrichers (LiteLLM /model/info, llama.cpp /props).
+    let mut litellm_info: BTreeMap<String, Value> = BTreeMap::new();
+    if matches!(endpoint.metadata, MetadataMode::Litellm | MetadataMode::All) {
         let legacy_base = (root_base != url).then_some(root_base);
         for base in std::iter::once(url.as_str()).chain(legacy_base) {
             let Ok(resp) = get(&format!("{base}/model/info"), timeout.min(2)) else {
@@ -389,65 +458,50 @@ pub(crate) fn discover_inventory(
                 break;
             }
         }
-
-        let llamacpp_ctx: Option<u64> = get(&format!("{root_base}/props"), timeout.min(2))
-            .ok()
-            .and_then(|v| {
-                v.get("default_generation_settings")
-                    .and_then(|g| g.get("n_ctx"))
-                    .and_then(|n| n.as_u64())
-            })
-            .filter(|&n| n > 0);
-
-        let mut models = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(id) = row.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let prior = cached_by_id.get(id);
-            let mut m = normalize_http_model(
-                id,
-                row,
-                litellm_info.get(id),
-                prior,
-                llamacpp_ctx,
-                defaults,
-            );
-            // A matching published entry can enrich a plain /models row
-            // or veto an opt-in. Never carry a prior HTTP opt-in forward.
-            if let Some(entry) = prior.filter(|_| has_published) {
-                m.fast_mode = entry.fast_mode && (row.get("fast_mode").is_none() || m.fast_mode);
-            }
-            apply_overrides(&mut m, overrides);
-            models.push(m);
-        }
-
-        let mut catalog = Catalog {
-            updated_at: now_epoch(),
-            gateway_url: url.clone(),
-            gateway_status: "ready".to_string(),
-            models,
-        };
-        catalog.validate_fast_modes();
-        if let Err(err) = cache_inventory(endpoint, paths, &catalog) {
-            eprintln!("Warning: could not update model cache ({err})");
-        }
-        Ok(catalog)
-    })();
-
-    match live_result {
-        Ok(cat) => Ok(filtered(cat)),
-        Err(err) => {
-            if let Some(fallback) = cached {
-                Ok(filtered(fallback))
-            } else {
-                Err(Error::msg(format!(
-                    "Cannot discover models from {} ({err}). Check endpoint URL or pass --model with --allow-unknown-model.",
-                    url
-                )))
-            }
-        }
     }
+    let llamacpp_ctx = matches!(endpoint.metadata, MetadataMode::LlamaCpp | MetadataMode::All)
+        .then(|| get(&format!("{root_base}/props"), timeout.min(2)).ok())
+        .flatten()
+        .and_then(|v| {
+            v.get("default_generation_settings")
+                .and_then(|g| g.get("n_ctx"))
+                .and_then(|n| n.as_u64())
+        })
+        .filter(|&n| n > 0);
+
+    let mut models = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row["id"].as_str().expect("validated model ID");
+        let prior = cached_by_id.get(id);
+        let mut m = normalize_http_model(
+            id,
+            row,
+            litellm_info.get(id),
+            prior,
+            llamacpp_ctx,
+            defaults,
+        );
+        // A matching published entry can enrich a plain /models row
+        // or veto an opt-in. Never carry a prior HTTP opt-in forward.
+        if let Some(entry) = prior.filter(|_| has_published) {
+            m.fast_mode = entry.fast_mode && (row.get("fast_mode").is_none() || m.fast_mode);
+        }
+        apply_overrides(&mut m, overrides);
+        models.push(m);
+    }
+
+    let mut catalog = Catalog {
+        updated_at: now_epoch(),
+        gateway_url: url.clone(),
+        gateway_status: "ready".to_string(),
+        source: Some("live"),
+        models,
+    };
+    catalog.validate_fast_modes();
+    if let Err(err) = cache_inventory(endpoint, paths, &catalog) {
+        eprintln!("Warning: could not update model cache ({err})");
+    }
+    Ok(filtered(catalog))
 }
 
 fn normalize_http_model(

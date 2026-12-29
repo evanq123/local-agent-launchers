@@ -322,6 +322,22 @@ pub fn install(paths: &HarnessPaths, _cfg: &WorkspaceConfig) -> Result<()> {
     Ok(())
 }
 
+// A qualified model can name a native provider. Never invent a local model
+// that would change that routing decision. Use --provider llm-local for a
+// qualified unlisted ID, or use the llm-local/ prefix.
+fn explicit_endpoint_model(native: &WrapperFlags) -> Option<&str> {
+    let id = native.model.as_deref()?;
+    match native.provider.as_deref() {
+        Some(PI_PROVIDER) => Some(id),
+        Some(_) => None,
+        None => match id.split_once('/') {
+            Some((PI_PROVIDER, bare)) => Some(bare),
+            Some(_) => None,
+            None => Some(id),
+        },
+    }
+}
+
 // Pi accepts both --provider NAME --model vendor/id and --model NAME/id.
 // An explicit provider owns the entire model string, including any slashes.
 fn native_route(
@@ -368,6 +384,7 @@ fn explicit_provider_owns_qualified_model_and_effort() {
     let mut args = ["--provider", "openrouter", "--model", "vendor/model"].map(String::from).to_vec();
     let native = parse_wrapper_flags(&args, true, true).unwrap();
     let policy = CloudPolicy::resolve(&Default::default(), None, &["openrouter".into()]);
+    assert_eq!(explicit_endpoint_model(&native), None);
     assert!(native_route(&native, &[], &policy, &mut args).unwrap());
     assert!(native_route(&native, &[], &CloudPolicy::default(), &mut args).is_err());
 
@@ -382,6 +399,10 @@ fn explicit_provider_owns_qualified_model_and_effort() {
 
     let mut local_args = vec!["--model".into(), "vendor/model".into()];
     let native = parse_wrapper_flags(&local_args, true, true).unwrap();
+    assert_eq!(explicit_endpoint_model(&native), None);
+    assert_eq!(explicit_endpoint_model(&WrapperFlags {
+        provider: Some(PI_PROVIDER.into()), ..native.clone()
+    }), Some("vendor/model"));
     assert!(native_route(&native, &[], &policy, &mut local_args).is_err());
     assert!(!native_route(&native, &models, &policy, &mut local_args).unwrap());
     assert_eq!(local_args, ["--provider", PI_PROVIDER, "--model", "vendor/model"]);
@@ -451,8 +472,9 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             .get(HARNESS_NAME)
             .and_then(|h| h.sync_extensions)
             .unwrap_or(true);
-        let mut models = ctx.launch_inventory(true)?;
         let native = parse_wrapper_flags(&passthrough, true, true)?;
+        let explicit = explicit_endpoint_model(&native);
+        let mut models = ctx.launch_inventory_for(true, explicit)?;
         let native_provider = native_route(&native, &models, &ctx.cloud, &mut passthrough)?;
         if native_provider && ctx.flags.pick_model {
             return Err(Error::msg("Pi's local picker cannot select a native cloud model."));
