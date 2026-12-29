@@ -10,6 +10,61 @@ use crate::{Error, Result};
 
 pub const KEYLESS_PLACEHOLDER: &str = "local-no-key";
 
+/// Routers run another copy of the launcher to refresh discovery. Bind the client key
+/// to that invocation's harness, profile and complete URL (including the path).
+pub(crate) const GATEWAY_SCOPE: &str = "LLM_HARNESS_GATEWAY_SCOPE";
+
+pub(crate) fn gateway_scope(harness: &str, endpoint: &EndpointConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in [
+        harness,
+        &endpoint.name,
+        &endpoint.normalized_base_url(),
+        &endpoint.effective_anthropic_base_url(),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Never forward ambient gateway credentials to a second destination. A named
+/// credential in the selected profile or an explicit command-line choice is
+/// independent of the default endpoint's automatic lookup.
+pub(crate) fn scoped_auth(
+    harness: &str,
+    endpoint: &EndpointConfig,
+    default_profile: bool,
+    url_changed: bool,
+    explicit_var: Option<&str>,
+) -> AuthConfig {
+    if let Some(var) = explicit_var.map(str::trim).filter(|v| !v.is_empty()) {
+        return AuthConfig::Env { var: var.to_string() };
+    }
+    if let Some(scope) = std::env::var_os(GATEWAY_SCOPE) {
+        if scope == gateway_scope(harness, endpoint).as_str() {
+            // The parent already selected a credential (or a keyless placeholder).
+            // Never fall back to the user's gateway-key file on a router refresh.
+            return match std::env::var("LLM_GATEWAY_API_KEY") {
+                Ok(key) if !key.is_empty() && key != KEYLESS_PLACEHOLDER => {
+                    AuthConfig::Env { var: "LLM_GATEWAY_API_KEY".into() }
+                }
+                _ => AuthConfig::None,
+            };
+        }
+        if matches!(&endpoint.auth, AuthConfig::Auto)
+            || matches!(&endpoint.auth, AuthConfig::Env { var } if var.eq_ignore_ascii_case("LLM_GATEWAY_API_KEY"))
+        {
+            return AuthConfig::None;
+        }
+    }
+    if url_changed || (!default_profile && matches!(endpoint.auth, AuthConfig::Auto)) {
+        return AuthConfig::None;
+    }
+    endpoint.auth.clone()
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedAuth {
     /// Bearer token sent on HTTP discovery requests (`None` for keyless endpoints).

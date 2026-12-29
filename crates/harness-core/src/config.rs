@@ -403,9 +403,8 @@ impl WorkspaceConfig {
             cfg.model_overrides.extend(extra.model_overrides);
         }
 
-        if cfg.endpoints.is_empty() {
-            cfg.endpoints
-                .insert("local".to_string(), EndpointConfig::default());
+        if cfg.default_endpoint == default_endpoint_name() {
+            cfg.endpoints.entry(default_endpoint_name()).or_default();
         }
         for (name, ep) in &mut cfg.endpoints {
             if ep.name.is_empty() || ep.name == "local" {
@@ -436,21 +435,20 @@ impl WorkspaceConfig {
             .or(harness_endpoint)
             .unwrap_or(&self.default_endpoint);
 
-        let mut ep = if let Some(found) = self.endpoints.get(selected_name) {
-            found.clone()
-        } else if cli_endpoint.is_some() || env_endpoint.is_some() {
-            return Err(Error::msg(format!(
+        let mut ep = self.endpoints.get(selected_name).cloned().ok_or_else(|| {
+            Error::msg(format!(
                 "Unknown endpoint profile '{selected_name}'. Available: {}",
                 self.endpoints
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
-            )));
-        } else {
-            EndpointConfig::default()
-        };
+            ))
+        })?;
 
+        // Nested launcher commands use this as the profile selector. An optional
+        // display name inside a table must never alias another profile.
+        ep.name = selected_name.to_string();
         let configured_url = ep.normalized_base_url();
         let mut explicit_url_override = false;
         if let Some(url) = cli_base_url.filter(|u| !u.trim().is_empty()) {
@@ -470,13 +468,11 @@ impl WorkspaceConfig {
             }
         }
 
-        if configured_url != ep.normalized_base_url() {
+        let url_changed = configured_url != ep.normalized_base_url();
+        if url_changed {
             ep.headers.clear();
             ep.anthropic_base_url = None;
             ep.catalog_file = None;
-            if !matches!(ep.auth, AuthConfig::Auto) {
-                ep.auth = AuthConfig::None;
-            }
         }
         ep.validate_headers()?;
         if let Some(root) = &ep.anthropic_base_url
@@ -485,18 +481,13 @@ impl WorkspaceConfig {
             ep.anthropic_base_url = Some(validate_url(root)?);
         }
 
-        if let Some(var) = cli_api_key_env.filter(|v| !v.trim().is_empty()) {
-            ep.auth = AuthConfig::Env {
-                var: var.trim().to_string(),
-            };
-        } else if let Ok(key_file) = std::env::var("LLM_GATEWAY_KEY_FILE") {
-            let trimmed = key_file.trim();
-            if !trimmed.is_empty() {
-                ep.auth = AuthConfig::File {
-                    path: trimmed.to_string(),
-                };
-            }
-        }
+        ep.auth = crate::auth::scoped_auth(
+            harness,
+            &ep,
+            selected_name == self.default_endpoint,
+            url_changed,
+            cli_api_key_env,
+        );
 
         if let Some(wire) = cli_wire_api {
             ep.wire_api = wire;
@@ -518,7 +509,27 @@ impl WorkspaceConfig {
 
     pub fn resolve_cloud_policy(&self, harness: &str, cli_allow: &[String]) -> CloudPolicy {
         let per_harness = self.harnesses.get(harness).and_then(|h| h.cloud.as_ref());
-        CloudPolicy::resolve(&self.cloud, per_harness, cli_allow)
+        let mut policy = CloudPolicy::resolve(&self.cloud, per_harness, cli_allow);
+        for ep in self.endpoints.values() {
+            if let AuthConfig::Env { var } = &ep.auth {
+                policy.gateway_vars.insert(var.to_ascii_uppercase());
+            }
+        }
+        policy
+    }
+
+    pub fn launch_policy(
+        &self,
+        harness: &str,
+        cli_allow: &[String],
+        endpoint: &EndpointConfig,
+    ) -> CloudPolicy {
+        let mut policy = self.resolve_cloud_policy(harness, cli_allow);
+        policy.gateway_scope = Some(crate::auth::gateway_scope(harness, endpoint));
+        if let AuthConfig::Env { var } = &endpoint.auth {
+            policy.gateway_vars.insert(var.to_ascii_uppercase());
+        }
+        policy
     }
 
     pub fn sample_toml() -> &'static str {
@@ -539,7 +550,8 @@ wire_api = "responses"  # current Codex requires Responses
 # anthropic_base_url = "http://127.0.0.1:4000/anthropic"
 # headers = { X-Workload = "interactive" }  # nonsecret values only, use auth for keys
 # compat.exclude_models = ["*embed*", "*rerank*"]  # optional model ID globs
-# auth = { mode = "auto" }  # auto checks LLM_GATEWAY_API_KEY, key file, then keyless
+# auth = { mode = "auto" }  # automatic keys apply only to the configured default endpoint
+# Bind other profiles with env/file. For a URL override, use --api-key-env VAR to opt in.
 # auth = { mode = "none" }
 # auth = { mode = "env", var = "LLM_GATEWAY_API_KEY" }
 # auth = { mode = "file", path = "~/.config/llm-harnesses/gateway-key" }

@@ -108,6 +108,7 @@ fn plugin_registers_headers_on_the_provider_itself() {
     let out = std::process::Command::new(node)
         .current_dir(plugin)
         .env_remove("LLM_GATEWAY_API_KEY")
+        .env("LLM_GATEWAY_URL", "https://example.com/v1")
         .env(
             "OPENCODE_HARNESS_HEADERS",
             r#"{"X-Workload":"interactive"}"#,
@@ -125,6 +126,13 @@ fn plugin_registers_headers_on_the_provider_itself() {
             })
             assert.deepEqual(info.headers, {'X-Workload': 'interactive'})
             assert.equal(info.settings.headers, undefined)
+            info = undefined
+            process.env.LLM_GATEWAY_URL = 'https://example.com/another-tenant'
+            await router.setup({
+              options: {catalogFile: 'catalog.json'},
+              provider: {transform: fn => fn({list: () => [], add: v => {info = v.info}})}
+            })
+            assert.equal(info, undefined)
         "#,
         ])
         .output()
@@ -134,4 +142,22 @@ fn plugin_registers_headers_on_the_provider_itself() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn opencode_preserves_custom_plugins_and_incompatible_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("opencode.json");
+    let plugin = tmp.path().join("local-router");
+    for contents in ["{", r#"{"plugins":{"custom":true}}"#] {
+        fs::write(&file, contents).unwrap();
+        assert!(configure(tmp.path(), &plugin, None).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), contents);
+    }
+    fs::write(&file, r#"{"plugins":["file:///custom/router-v2"]}"#).unwrap();
+    configure(tmp.path(), &plugin, None).unwrap();
+    configure(tmp.path(), &plugin, None).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(config["plugins"][0], "file:///custom/router-v2");
+    assert_eq!(config["plugins"].as_array().unwrap().len(), 2);
 }

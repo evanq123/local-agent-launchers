@@ -171,7 +171,8 @@ fn now_epoch() -> f64 {
 }
 
 fn normalize_url_key(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+    // Paths may be case-sensitive tenant identifiers on the same host.
+    url.trim().trim_end_matches('/').to_string()
 }
 
 /// Only reuse a published `catalog.json` if its `gateway_url` matches the active endpoint

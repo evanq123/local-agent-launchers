@@ -23,9 +23,9 @@ const ALL_HARNESSES: &[&str] = &[
 
 fn dispatch_harness(name: &str, args: &[String]) -> Result<i32> {
     match name {
-        "openclaude" => openclaude_harness::run(args),
+        "openclaude" => openclaude_harness::run_with_umbrella(args, true),
         "opencodex" => opencodex_harness::run(args),
-        "opencode" | "opencode2" => opencode_harness::run(args),
+        "opencode" | "opencode2" => opencode_harness::run_with_umbrella(args, true),
         "qwencode" | "qwen" => qwencode_harness::run(args),
         "pi" => pi_harness::run(args),
         "omp" => omp_harness::run(args),

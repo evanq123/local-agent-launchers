@@ -168,7 +168,8 @@ async function refreshCatalog($, data, {strict = false} = {}) {
     return {data}
   }
   try {
-    const result = await $.process.run([bin, '--router-catalog', data.selected, '--refresh'])
+    const prefix = await $.env.get('OPENCLAUDE_HARNESS_UMBRELLA') === 'true' ? ['openclaude'] : []
+    const result = await $.process.run([bin, ...prefix, '--router-catalog', data.selected, '--refresh'])
     if (!result || result.exitCode !== 0) {
       if (strict) return {error: 'Endpoint discovery failed; existing selection retained.'}
       return {data}

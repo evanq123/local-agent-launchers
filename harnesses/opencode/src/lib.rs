@@ -54,10 +54,16 @@ pub fn configure(
 ) -> Result<PathBuf> {
     ensure_private_dir(home)?;
     let cfg_path = home.join("opencode.json");
-    let mut data: Value = if cfg_path.is_file() {
-        serde_json::from_str(&fs::read_to_string(&cfg_path)?).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({"$schema": "https://opencode.ai/config.json"})
+    if cfg_path.is_symlink() {
+        return Err(Error::msg("Cannot replace a linked opencode.json. Use a separate LLM_HARNESS_HOME."));
+    }
+    let mut data: Value = match fs::read_to_string(&cfg_path) {
+        Ok(contents) => serde_json::from_str(&contents)
+            .map_err(|_| Error::msg("Cannot parse opencode.json. Existing settings left unchanged."))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            json!({"$schema": "https://opencode.ai/config.json"})
+        }
+        Err(e) => return Err(e.into()),
     };
     let obj = data
         .as_object_mut()
@@ -79,22 +85,18 @@ pub fn configure(
         "options": Value::Object(plugin_opts),
     });
 
-    let mut plugins: Vec<Value> = obj
-        .get("plugins")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| {
-            let pkg = p
-                .as_str()
-                .or_else(|| p.get("package").and_then(|v| v.as_str()))
-                .unwrap_or("");
-            !pkg.ends_with("/router-v2") && pkg != plugin_uri
-        })
-        .collect();
+    let plugins = obj.entry("plugins")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| Error::msg("Expected a plugins list in opencode.json"))?;
+    plugins.retain(|p| {
+        let pkg = p
+            .as_str()
+            .or_else(|| p.get("package").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        pkg != plugin_uri && !pkg.ends_with("/assets/opencode/router-v2")
+    });
     plugins.push(entry);
-    obj.insert("plugins".into(), Value::Array(plugins));
 
     write_json_pretty(&cfg_path, &data, 0o600)?;
     Ok(cfg_path)
@@ -387,6 +389,11 @@ fn format_model_arg(
 }
 
 pub fn run(raw_args: &[String]) -> Result<i32> {
+    run_with_umbrella(raw_args, false)
+}
+
+// Nested discovery re-enters the same executable with the same credential scope.
+pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
     let args = if raw_args.first().map(|s| s.as_str()) == Some("--") {
         &raw_args[1..]
     } else {
@@ -519,6 +526,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         &ctx.paths,
         Some(&inline),
     )?;
+    env.insert("OPENCODE_HARNESS_UMBRELLA".into(), umbrella.to_string());
     if let Some(p) = picked_env {
         env.insert("LLM_PICKED_MODEL".into(), p);
     }

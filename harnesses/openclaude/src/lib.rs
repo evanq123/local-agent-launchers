@@ -368,6 +368,8 @@ pub fn build_env(
         }
         if let Some(k) = api_key {
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), k.to_string());
+            // The nested catalog refresh may reuse only this launch's scoped endpoint key.
+            env.insert("LLM_GATEWAY_API_KEY".into(), k.to_string());
         }
         if let Some(m) = model {
             env.insert("ANTHROPIC_MODEL".into(), m.to_string());
@@ -646,6 +648,11 @@ fn explicit_thinking_is_independent_of_effort() {
 }
 
 pub fn run(raw_args: &[String]) -> Result<i32> {
+    run_with_umbrella(raw_args, false)
+}
+
+// Nested discovery re-enters the same executable with the same credential scope.
+pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
     let args = if raw_args.first().map(|s| s.as_str()) == Some("--") {
         &raw_args[1..]
     } else {
@@ -742,6 +749,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         return exec_replace(&adapter, &[], &env);
     }
 
+    env.insert("OPENCLAUDE_HARNESS_UMBRELLA".into(), umbrella.to_string());
     let plugin_dir = ensure_router_plugin(&ctx.paths)?;
     let mut final_args = vec!["--plugin-dir".to_string(), plugin_dir.display().to_string()];
     if ctx.flags.fast {

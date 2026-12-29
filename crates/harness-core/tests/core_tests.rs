@@ -526,6 +526,45 @@ fn endpoint_headers_stay_with_the_selected_url() {
     let other = resolve("https://other.example/v1");
     assert!(other.headers.is_empty());
     assert!(other.anthropic_base_url.is_none());
+    assert_eq!(other.auth, AuthConfig::None);
+}
+
+#[test]
+fn endpoint_key_sources_require_independent_permission_to_reach_a_native_client() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(root.path());
+    let cfg: WorkspaceConfig = toml::from_str(
+        r#"
+        [endpoints.local]
+        auth = { mode = "env", var = "OPENAI_API_KEY" }
+        [endpoints.second]
+        auth = { mode = "env", var = "SECOND_KEY" }
+        [cloud.credentials.other]
+        env_var = "CUSTOM_SOURCE"
+        "#,
+    ).unwrap();
+    let inherited = BTreeMap::from([
+        ("OPENAI_API_KEY".into(), "fixture-native".into()),
+        ("SECOND_KEY".into(), "fixture-inactive".into()),
+        ("CUSTOM_SOURCE".into(), "fixture-custom".into()),
+        ("Gemini_Api_Key".into(), "fixture-mixed".into()),
+        ("OtEl_Exporter_Endpoint".into(), "fixture-telemetry".into()),
+    ]);
+    let env = |allowed: &str| {
+        let policy = cfg.launch_policy("pi", &[allowed.into()], &cfg.endpoints["local"]);
+        build_private_env("pi", &inherited, &policy, &paths, &[]).unwrap()
+    };
+    for allowed in ["none", "openai", "other", "all"] {
+        let child = env(allowed);
+        assert!(!child.contains_key("SECOND_KEY"));
+        assert!(!child.contains_key("OtEl_Exporter_Endpoint"));
+        assert_eq!(child.contains_key("OPENAI_API_KEY"), matches!(allowed, "openai" | "all"));
+        assert_eq!(child.contains_key("CUSTOM_SOURCE"), matches!(allowed, "other" | "all"));
+        assert_eq!(
+            child.keys().any(|key| key.eq_ignore_ascii_case("GEMINI_API_KEY")),
+            allowed == "all"
+        );
+    }
 }
 
 #[test]

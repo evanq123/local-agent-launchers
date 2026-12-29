@@ -315,6 +315,10 @@ pub struct CloudPolicy {
     pub mode: CloudMode,
     pub allowed: BTreeSet<String>,
     pub credentials: BTreeMap<String, CloudCredential>,
+    /// Gateway credentials are separate from cloud opt-ins. Children receive only
+    /// the selected key, never the source variables for other endpoint profiles.
+    pub(crate) gateway_vars: BTreeSet<String>,
+    pub(crate) gateway_scope: Option<String>,
 }
 
 impl Default for CloudPolicy {
@@ -323,6 +327,8 @@ impl Default for CloudPolicy {
             mode: CloudMode::None,
             allowed: BTreeSet::new(),
             credentials: BTreeMap::new(),
+            gateway_vars: BTreeSet::new(),
+            gateway_scope: None,
         }
     }
 }
@@ -378,6 +384,7 @@ impl CloudPolicy {
             mode,
             allowed,
             credentials,
+            ..Self::default()
         }
     }
 
@@ -481,7 +488,13 @@ impl CloudPolicy {
                     injected.insert(target_env, val);
                 }
             } else if let Some(ref var) = cred.env_var
-                && let Some(val) = inherited.get(var)
+                && let Some(val) = inherited.get(var).or_else(|| {
+                    if cfg!(windows) {
+                        inherited.iter().find(|(key, _)| key.eq_ignore_ascii_case(var)).map(|(_, v)| v)
+                    } else {
+                        None
+                    }
+                })
                     && !val.trim().is_empty() {
                         injected.insert(target_env, val.clone());
                     }

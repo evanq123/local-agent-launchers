@@ -187,7 +187,7 @@ impl LaunchContext {
             flags.api_key_env.as_deref(),
             flags.wire_api,
         )?;
-        let cloud = config.resolve_cloud_policy(harness, &flags.allow_cloud);
+        let cloud = config.launch_policy(harness, &flags.allow_cloud, &endpoint);
         Ok(Self {
             paths,
             config,

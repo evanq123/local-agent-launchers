@@ -62,6 +62,7 @@ async function loadGateway(context) {
     const bin = process.env.OPENCODE_HARNESS_BIN || 'opencode'
     const picked = process.env.LLM_PICKED_MODEL
     const args = picked ? ['--router-catalog', picked] : ['catalog', '--refresh']
+    if (process.env.OPENCODE_HARNESS_UMBRELLA === 'true') args.unshift('opencode')
     const {stdout} = await execute(bin, args, {
       env: process.env,
       timeout: 30000,
@@ -70,6 +71,13 @@ async function loadGateway(context) {
     catalog = JSON.parse(stdout)
   }
   if (catalog.gateway_status !== 'ready') throw new Error('Endpoint is unavailable')
+  // A cached or externally supplied catalog cannot choose where to send the key.
+  const endpoint = process.env.LLM_GATEWAY_URL
+  if (!endpoint || typeof catalog.gateway_url !== 'string' ||
+      catalog.gateway_url.replace(/\/+$/, '') !== endpoint) {
+    throw new Error('Catalog does not match the selected endpoint')
+  }
+  catalog.gateway_url = endpoint
   const apiKey = process.env.LLM_GATEWAY_API_KEY || 'local-no-key'
   const disableTimeouts = process.env.OPENCODE_HARNESS_DISABLE_TIMEOUTS !== '0'
   const allowChatTemplate = process.env.OPENCODE_HARNESS_REASONING_TRANSPORT !== 'none'
