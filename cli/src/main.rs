@@ -1,4 +1,4 @@
-//! Optional umbrella CLI (`llm-harnesses`) dispatching to all 9 standalone harness crates.
+//! Optional umbrella CLI (`llm-harnesses`) dispatching to all standalone harness crates.
 
 mod doctor;
 mod playwright;
@@ -13,6 +13,7 @@ use serde_json::json;
 const ALL_HARNESSES: &[&str] = &[
     "openclaude",
     "opencodex",
+    "openmuse",
     "opencode",
     "qwencode",
     "pi",
@@ -26,6 +27,7 @@ fn dispatch_harness(name: &str, args: &[String]) -> Result<i32> {
     match name {
         "openclaude" => openclaude_harness::run_with_umbrella(args, true),
         "opencodex" => opencodex_harness::run(args),
+        "openmuse" => openmuse_harness::run(args),
         "opencode" | "opencode2" => opencode_harness::run_with_umbrella(args, true),
         "qwencode" | "qwen" => qwencode_harness::run(args),
         "pi" => pi_harness::run(args),
@@ -61,7 +63,7 @@ fn print_help() {
          \t{}\n\
          \n\
          NOTE: Every harness can also be built/downloaded as its own standalone binary\n\
-         (e.g. `openclaude`, `opencodex`, `opencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`).",
+         (e.g. `openclaude`, `opencodex`, `openmuse`, `opencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`).",
         env!("CARGO_PKG_VERSION"),
         ALL_HARNESSES.join(", ")
     );

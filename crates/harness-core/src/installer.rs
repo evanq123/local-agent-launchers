@@ -237,6 +237,16 @@ pub fn verify_sri(path: &Path, integrity: &str) -> Result<()> {
 
 /// Resumable HTTPS download to `destination`.
 pub fn download_resumable(url: &str, destination: &Path, expected_size: Option<u64>) -> Result<()> {
+    download_resumable_with_agent(url, destination, expected_size, || download_agent(300))
+}
+
+/// Callers that pin a single download origin can supply a non-redirecting agent.
+pub(crate) fn download_resumable_with_agent(
+    url: &str,
+    destination: &Path,
+    expected_size: Option<u64>,
+    agent: impl FnOnce() -> Result<ureq::Agent>,
+) -> Result<()> {
     if let Some(parent) = destination.parent() {
         ensure_private_dir(parent)?;
     }
@@ -254,7 +264,7 @@ pub fn download_resumable(url: &str, destination: &Path, expected_size: Option<u
         }
     }
 
-    let agent = download_agent(300)?;
+    let agent = agent()?;
     let mut req = agent.get(url);
     if existing > 0 {
         req = req.set("Range", &format!("bytes={existing}-"));
@@ -273,6 +283,9 @@ pub fn download_resumable(url: &str, destination: &Path, expected_size: Option<u
         Err(e) => return Err(Error::msg(format!("Download failed for {url}: {e}"))),
     };
 
+    if !matches!(resp.status(), 200 | 206) {
+        return Err(Error::msg(format!("Unexpected download status {}", resp.status())));
+    }
     let append = existing > 0 && resp.status() == 206;
     let mut out = if append {
         OpenOptions::new().create(true).append(true).open(destination)?
@@ -280,7 +293,11 @@ pub fn download_resumable(url: &str, destination: &Path, expected_size: Option<u
         File::create(destination)?
     };
 
-    let mut reader = resp.into_reader();
+    // Limit oversized responses, keeping one excess byte for the size check.
+    let limit = expected_size.map_or(u64::MAX, |size| {
+        (if append { size - existing } else { size }).saturating_add(1)
+    });
+    let mut reader = resp.into_reader().take(limit);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = reader
@@ -292,6 +309,11 @@ pub fn download_resumable(url: &str, destination: &Path, expected_size: Option<u
         out.write_all(&buf[..n])?;
     }
     out.flush()?;
+    if let Some(size) = expected_size
+        && out.metadata()?.len() != size
+    {
+        return Err(Error::msg("Download size does not match the expected length"));
+    }
     Ok(())
 }
 

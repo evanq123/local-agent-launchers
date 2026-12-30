@@ -49,6 +49,7 @@ fn changing_url_never_forwards_inherited_or_saved_credentials() {
     for harness in [
         "openclaude",
         "opencodex",
+        "openmuse",
         "opencode",
         "pi",
         "omp",

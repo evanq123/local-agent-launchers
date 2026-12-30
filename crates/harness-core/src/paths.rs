@@ -2,8 +2,8 @@
 //!
 //! By default each harness uses its native home directory (`~/.pi/agent`,
 //! `~/.config/opencode`, `~/.omp/agent`, `~/.qwen`, `~/.dsh`, `~/.hermes`, `~/.vibe`),
-//! EXCEPT `openclaude` (`~/.openclaude`) and `opencodex` (`~/.opencodex`) which use
-//! dedicated directories so they never conflict with official `~/.claude` or `~/.codex`.
+//! except `openclaude`, `opencodex` and `openmuse`, which use dedicated directories
+//! to avoid conflicts with their official clients.
 //!
 //! Setting `LLM_HARNESS_HOME` switches all harnesses into portable isolated mode
 //! under `<LLM_HARNESS_HOME>/data/homes/<harness>`.
@@ -83,6 +83,7 @@ impl HarnessPaths {
     ///
     /// - `openclaude` -> `~/.openclaude` (never conflicts with official `~/.claude`)
     /// - `opencodex`  -> `~/.opencodex`  (never conflicts with official `~/.codex`)
+    /// - `openmuse`   -> `$OPENMUSE_HOME` or `~/.openmuse`
     /// - `pi`         -> `$PI_CODING_AGENT_DIR` or `~/.pi/agent`
     /// - `opencode`   -> `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`
     /// - `omp`        -> `~/.omp/agent`
@@ -114,6 +115,8 @@ impl HarnessPaths {
                 .unwrap_or_else(|| user_home.join(".openclaude")),
             "opencodex" => env_dir("OPENCODEX_HOME")
                 .unwrap_or_else(|| user_home.join(".opencodex")),
+            "openmuse" => env_dir("OPENMUSE_HOME")
+                .unwrap_or_else(|| user_home.join(".openmuse")),
             "pi" => env_dir("PI_CODING_AGENT_DIR")
                 .unwrap_or_else(|| user_home.join(".pi").join("agent")),
             "opencode" => env_dir("XDG_CONFIG_HOME")

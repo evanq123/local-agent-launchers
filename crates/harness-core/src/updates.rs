@@ -18,6 +18,7 @@ const BINS: &[&str] = &[
     "llm-harnesses",
     "openclaude",
     "opencodex",
+    "openmuse",
     "opencode",
     "opencode2",
     "qwencode",
@@ -56,6 +57,16 @@ fn target(p: Platform) -> Result<String> {
     };
     Ok(format!("{}-{suffix}", p.arch.rust_arch()))
 }
+// Older updaters enforce exact membership and would reject a bundle containing
+// OpenMuse. Keep their original download name and select v2 for new releases.
+fn bundle_name(p: Platform, ver: &str) -> Result<String> {
+    let generation = if version(ver)? < [0, 6, 0] { "" } else { "v2-" };
+    Ok(format!(
+        "llm-harnesses-bundle-{generation}{}.tar.gz",
+        target(p)?
+    ))
+}
+
 #[derive(Deserialize)]
 struct Asset {
     name: String,
@@ -97,7 +108,7 @@ impl Release {
         Ok(release)
     }
     fn bundle(&self, p: Platform) -> Result<(&Asset, &str)> {
-        let name = format!("llm-harnesses-bundle-{}.tar.gz", target(p)?);
+        let name = bundle_name(p, self.stable()?)?;
         let asset = self
             .assets
             .iter()
@@ -228,6 +239,9 @@ fn recognized(path: &Path, os: Os) -> Result<bool> {
 }
 fn extract(path: &Path, stage: &Path, p: Platform, ver: &str) -> Result<()> {
     let mut expected = names(p);
+    if version(ver)? < [0, 6, 0] {
+        expected.remove(&p.exe_name("openmuse"));
+    }
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(path)?));
     for entry in tar.entries()? {
         let mut e = entry?;
@@ -351,7 +365,8 @@ fn apply(dir: &Path, p: Platform, stage: &Path, state: &Path) -> Result<()> {
     let mut rows = vec![];
     for name in names(p) {
         let dest = dir.join(&name);
-        if !recognized(&dest, p.os)? {
+        // A pinned pre-OpenMuse archive has no replacement for that wrapper.
+        if !stage.join(&name).is_file() || !recognized(&dest, p.os)? {
             continue;
         }
         let old = installer::sha256_file(&dest)?;
@@ -555,9 +570,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let archive = tmp
-            .path()
-            .join(format!("dist/llm-harnesses-bundle-{host}.tar.gz"));
+        let archive = tmp.path().join("dist").join(bundle_name(p, VERSION).unwrap());
         let stage = tempfile::tempdir_in(tmp.path()).unwrap();
         extract(&archive, stage.path(), p, VERSION).unwrap();
 
@@ -596,6 +609,12 @@ mod tests {
         };
         run(&launcher, &["config", "init"]);
         run(&launcher, &["config", "show"]);
+        let muse = stage.path().join(p.exe_name("openmuse"));
+        let status = run(&muse, &["status"]);
+        assert_eq!(run(&launcher, &["launch", "openmuse", "status"]), status);
+        let row: serde_json::Value = serde_json::from_slice(&status).unwrap();
+        assert_eq!(row["harness"], "openmuse");
+        assert_eq!(row["installed"], false);
         let paths = HarnessPaths::from_root(&profile);
         assert!(paths.config_file().is_file());
         let endpoint = |model: &str, key: &str| {
@@ -712,8 +731,16 @@ auth = {{ mode = "file", path = "second-key" }}
         r.draft = false;
         assert_eq!(r.stable().unwrap(), "1.2.3");
         assert!(r.bundle(p).is_err());
+        assert_eq!(
+            bundle_name(p, "0.5.1").unwrap(),
+            format!("llm-harnesses-bundle-{}.tar.gz", target(p).unwrap())
+        );
+        assert_eq!(
+            bundle_name(p, "0.6.0").unwrap(),
+            format!("llm-harnesses-bundle-v2-{}.tar.gz", target(p).unwrap())
+        );
         r.assets.push(Asset {
-            name: format!("llm-harnesses-bundle-{}.tar.gz", target(p).unwrap()),
+            name: bundle_name(p, "1.2.3").unwrap(),
             size: 2,
             digest: None,
         });

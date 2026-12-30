@@ -427,6 +427,8 @@ def run(args, root, url, ca):
     env["LLM_HARNESS_HOME"] = str(home)
     rows = json.loads(cli("llm-harnesses", "list"))
     assert all(r["home"].startswith(str(home)) for r in rows)
+    assert json.loads(cli("openmuse", "status"))["home"] == str(home / "data/homes/openmuse")
+    assert MODEL in cli("openmuse", "catalog", "--refresh")
     assert sum(r["installed"] and bool(r["binary"]) for r in rows) == 2
     assert list((home / "cache/catalogs").glob("*.json"))
     refresh()

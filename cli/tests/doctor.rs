@@ -122,7 +122,8 @@ headers = {{ X-Example = "REDACT-header" }}
         let human = output(&mut cmd, 0);
         assert!(String::from_utf8_lossy(&human.stdout).contains("generation untested"));
         let report = parse(&output(cmd.arg("--json"), 0));
-        assert_eq!(report["clients"].as_object().unwrap().len(), 9);
+        assert_eq!(report["clients"].as_object().unwrap().len(), 10);
+        assert_eq!(report["clients"]["openmuse"]["endpoint"], "other_profile");
         assert_eq!(report["clients"]["pi"]["endpoint"], "other_profile");
         let ep = &report["endpoint"];
         assert_eq!(ep["reachable"], true);

@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Check standalone installation, update and rollback
+      - name: Check standalone installation, OpenMuse dispatch, update and rollback
         env:
           LAUNCHER_TEST_BIN_DIR: ${{ github.workspace }}/target/debug
         run: |
@@ -71,7 +71,7 @@ jobs:
             & $launcher $verb playwright
             if ($LASTEXITCODE -ne 0) { throw "Playwright $verb failed" }
           }
-          foreach ($client in @('openclaude', 'opencodex')) {
+          foreach ($client in @('openclaude', 'opencodex', 'openmuse')) {
             if (!(Test-Path "$env:LLM_HARNESS_HOME/data/homes/$client/skills/playwright-cli/SKILL.md")) {
               throw "Missing $client skill"
             }
@@ -97,7 +97,7 @@ jobs:
           pattern: wrappers-*
           merge-multiple: true
           path: dist
-      - name: Verify all bundles and write release manifest
+      - name: Verify legacy and complete wrapper bundles and write release manifest
         run: |
           python3 scripts/package-release.py manifest "$GITHUB_REF_NAME"
           (cd dist && sha256sum -c SHA256SUMS)

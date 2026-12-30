@@ -552,6 +552,10 @@ auth = { mode = "none" }
 mode = "none"          # "none" | "allowlist" | "all"
 providers = []         # e.g. ["openai", "anthropic", "gemini", "openrouter"]
 
+# Example per-harness endpoint selection:
+# [harnesses.openmuse]
+# endpoint = "local"
+
 # Example per-harness cloud opt-in:
 # [harnesses.opencode.cloud]
 # mode = "allowlist"

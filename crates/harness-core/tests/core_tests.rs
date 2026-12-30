@@ -112,6 +112,9 @@ fn cloud_policy_local_by_default_and_opt_in_allowlist_or_all() {
     inherited.insert("GEMINI_API_KEY".into(), "ai-inherited-gemini".into());
     inherited.insert("HF_TOKEN".into(), "hf_secret".into());
 
+    inherited.insert("MUSE_API_KEY".into(), "fixture".into());
+    inherited.insert("OPENMUSE_BIN".into(), "fixture".into());
+
     // 1. Default (local-only): strips all cloud keys AND telemetry.
     let local_policy = CloudPolicy::default();
     assert!(local_policy.is_local_only());
@@ -121,6 +124,8 @@ fn cloud_policy_local_by_default_and_opt_in_allowlist_or_all() {
     assert!(!env_local.contains_key("ANTHROPIC_API_KEY"));
     assert!(!env_local.contains_key("GEMINI_API_KEY"));
     assert!(!env_local.contains_key("HF_TOKEN"));
+    assert!(!env_local.contains_key("MUSE_API_KEY"));
+    assert!(!env_local.contains_key("OPENMUSE_BIN"));
     assert_eq!(env_local.get("DO_NOT_TRACK").map(String::as_str), Some("1"));
 
     // 2. Allowlist (anthropic + openai from key file): keeps only those, still strips gemini/hf/otel.
@@ -168,7 +173,7 @@ fn cloud_policy_local_by_default_and_opt_in_allowlist_or_all() {
 }
 
 #[test]
-fn harness_homes_use_native_defaults_and_dedicated_openclaude_opencodex_dirs() {
+fn harness_homes_use_native_defaults_and_dedicated_wrapper_dirs() {
     let fake_home = std::path::Path::new("/example/user");
     if std::env::var_os("OPENCLAUDE_HOME").is_none()
         && std::env::var_os("OPENCLAUDE_CONFIG_DIR").is_none()
@@ -182,6 +187,12 @@ fn harness_homes_use_native_defaults_and_dedicated_openclaude_opencodex_dirs() {
         assert_eq!(
             HarnessPaths::default_harness_home_for(fake_home, "opencodex"),
             fake_home.join(".opencodex")
+        );
+    }
+    if std::env::var_os("OPENMUSE_HOME").is_none() {
+        assert_eq!(
+            HarnessPaths::default_harness_home_for(fake_home, "openmuse"),
+            fake_home.join(".openmuse")
         );
     }
     assert_eq!(
@@ -231,6 +242,7 @@ fn harness_homes_use_native_defaults_and_dedicated_openclaude_opencodex_dirs() {
     for name in [
         "openclaude",
         "opencodex",
+        "openmuse",
         "opencode",
         "qwencode",
         "pi",

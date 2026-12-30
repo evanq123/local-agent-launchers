@@ -4,6 +4,7 @@ members = [
     "crates/harness-core",
     "harnesses/openclaude",
     "harnesses/opencodex",
+    "harnesses/openmuse",
     "harnesses/opencode",
     "harnesses/qwencode",
     "harnesses/pi",

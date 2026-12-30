@@ -1,6 +1,6 @@
 # Local Agent Launchers (`llm-harnesses`)
 
-Standalone Rust launchers, installers and configuration adapters for nine coding clients. Run them in a terminal or connect an ACP host to a supported client. The launchers need no source checkout, desktop application or companion service.
+Standalone Rust launchers, installers and configuration adapters for ten coding clients. Run them in a terminal or connect an ACP host to a supported client. The launchers need no source checkout, desktop application or companion service.
 
 Choose an inference endpoint on **Linux, macOS, and Windows**. Choose a harness that matches the [APIs your endpoint serves](#endpoint-compatibility).
 
@@ -16,6 +16,7 @@ Each crate in [`harnesses/`](harnesses/) builds into its own **standalone native
 |---|---|---|---|
 | [`harnesses/openclaude`](harnesses/openclaude) | `openclaude` | Official Anthropic Claude Code binary | None *(Node >=22 only for `--acp`)* |
 | [`harnesses/opencodex`](harnesses/opencodex) | `opencodex` | Official OpenAI Codex GitHub release | None *(Node >=22 only for `--acp`)* |
+| [`harnesses/openmuse`](harnesses/openmuse) | `openmuse` | Official Meta Muse Code stable binary | None |
 | [`harnesses/opencode`](harnesses/opencode) | `opencode`, `opencode2` | Official `@opencode/cli` **v2** native binary | **None** *(direct tarball download)* |
 | [`harnesses/omp`](harnesses/omp) | `omp` | Official `can1357/oh-my-pi` GitHub binary | None |
 | [`harnesses/qwencode`](harnesses/qwencode) | `qwencode`, `qwen` | Official `@qwen-code/qwen-code` (npm) | Node.js + npm |
@@ -23,9 +24,9 @@ Each crate in [`harnesses/`](harnesses/) builds into its own **standalone native
 | [`harnesses/dsh`](harnesses/dsh) | `dsh`, `dsh-web` | Official `@deepseek-ai/dsh` (npm) | Node.js + npm |
 | [`harnesses/vibe`](harnesses/vibe) | `vibe`, `vibe-acp` | Official `mistral-vibe` (PyPI) | `uv` |
 | [`harnesses/hermes`](harnesses/hermes) | `hermes` | Official `NousResearch/hermes-agent` (GitHub) | `uv` + `git` |
-| [`cli`](cli) | `llm-harnesses` | Optional umbrella CLI for all 9 harnesses | None |
+| [`cli`](cli) | `llm-harnesses` | Optional umbrella CLI for all 10 harnesses | None |
 
-All 9 harnesses run **unmodified upstream releases** (no forks to maintain). Every `<harness> update` verifies checksums/integrity, validates against a built-in loopback HTTP fixture, and atomically activates the new release while retaining the previous version for instant `<harness> rollback`.
+All 10 harnesses run **unmodified upstream releases** (no forks to maintain). Every `<harness> update` verifies checksums/integrity, validates against a built-in loopback HTTP fixture, and atomically activates the new release while retaining the previous version for instant `<harness> rollback`.
 
 ## Updating the wrappers
 
@@ -76,6 +77,7 @@ Set `base_url` to the OpenAI-compatible API prefix, usually ending in `/v1`. The
 |---|---|
 | OpenClaude | Anthropic Messages (`/v1/messages`) |
 | OpenCodex | OpenAI Responses (`/v1/responses`) |
+| OpenMuse | Streaming Responses or Chat Completions with streaming tool calls |
 | OpenCode, Qwen Code, Pi, OMP, DSH, Hermes, Vibe | OpenAI Chat Completions (`/v1/chat/completions`) |
 
 For a shared endpoint, OpenClaude derives its root by removing the final `/v1`. For a separate Messages prefix, set `anthropic_base_url` on the endpoint to the trusted root before `/v1/messages`. Both URLs use the same endpoint credential.
@@ -145,7 +147,7 @@ The request applies to this launch only. The wrappers leave saved speed preferen
 
 ### Custom endpoint headers
 
-Set literal, **nonsecret** HTTP headers on a named endpoint. All nine wrappers send them during model discovery and use each client's native settings for generation. The separate Messages URL, when configured, receives the same headers and credential. Only configure trusted destinations.
+Set literal, **nonsecret** HTTP headers on a named endpoint. All ten wrappers send them during model discovery and apply them to generation. The separate Messages URL, when configured, receives the same headers and credential. Only configure trusted destinations.
 
 ```toml
 [endpoints.team]
@@ -175,14 +177,15 @@ By default Rust uses native roots on macOS and Windows and bundled public roots 
 
 With both files populated you can remove the three launcher exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `REQUESTS_CA_BUNDLE` for these wrappers. First check an uncached gateway request, public downloads and a turn from each client. Keep the bundle current when public or private roots change. See the [disposable smoke checks](docs/portable-home.md#smoke-checks).
 
-## Home Directories (Native Defaults + Isolated OpenClaude & OpenCodex)
+## Home Directories (Native Defaults + Isolated OpenClaude, OpenCodex and OpenMuse)
 
-Each harness uses its standard home directory so your existing configs, extensions, and sessions work seamlessly — **except `openclaude` and `opencodex`**, which use dedicated directories so they never conflict with official `~/.claude` or `~/.codex` installations:
+Each harness uses its standard home directory so your existing configs, extensions, and sessions work seamlessly — **except `openclaude`, `opencodex` and `openmuse`**, which use dedicated directories so they never conflict with stock client installations:
 
 | Harness | Default Home / Config Path | Notes |
 |---|---|---|
 | `openclaude` | `~/.openclaude` | Dedicated `CLAUDE_CONFIG_DIR` (never touches `~/.claude`) |
 | `opencodex` | `~/.opencodex` | Dedicated `CODEX_HOME` (never touches `~/.codex`) |
+| `openmuse` | `~/.openmuse` | Private sessions and cache, isolated launch configuration |
 | `opencode` / `opencode2` | `~/.config/opencode` | Native OpenCode 2 config (`$XDG_CONFIG_HOME/opencode`) |
 | `pi` | `~/.pi/agent` | Native Pi dir (respects `$PI_CODING_AGENT_DIR`) |
 | `omp` | `~/.omp/agent` | Native Oh My Pi dir (separate from `~/.pi/agent`) |
@@ -244,7 +247,7 @@ pi --allow-cloud all
 
 ## Per-Harness Details & Differences from Upstream
 
-All 9 harnesses launch **unmodified upstream releases** (zero source forks, zero binary patches). Each wrapper adds endpoint wiring, telemetry opt-outs, safe checksum/fixture-gated updates, and a few harness-specific integrations where upstream tools need help with local models:
+All 10 harnesses launch **unmodified upstream releases** (zero source forks, zero binary patches). Each wrapper adds endpoint wiring, telemetry opt-outs, safe checksum/fixture-gated updates, and a few harness-specific integrations where upstream tools need help with local models:
 
 - **`openclaude` (Claude Code)**
   - Uses dedicated `~/.openclaude` (`CLAUDE_CONFIG_DIR`) so it never touches official `~/.claude`.
@@ -394,11 +397,29 @@ Field reference:
 - `fast_mode` *(optional)* accepts only the boolean `true` as an opt-in. For example, `{"id":"example","fast_mode":true}` enables [fast mode](#requesting-fast-mode) for that ID. A direct `/models` row can advertise the same field. If a matching published entry exists, it must opt in and its catalog must be ready. An explicit live `false` or malformed value blocks the request on refresh. Discovery and ACP can use the existing catalog offline, so keep the published file up to date.
 - `sampling_defaults`, `auto_compact_threshold`, `claude_profile` *(all optional)*: per-model hints (can also be supplied locally via `[[model_overrides]]` in `config.toml`).
 
+## OpenMuse
+
+Install the standalone `openmuse` executable on PATH, then install its private Muse Code runtime. The umbrella command `llm-harnesses install openmuse` also installs the runtime. If an older wrapper bundle lacks the standalone command, add the OpenMuse executable from the same release. Self-update replaces existing managed commands only.
+
+```sh
+openmuse install
+openmuse --orca-models-json
+openmuse --endpoint team --model example --effort high
+openmuse --base-url http://127.0.0.1:8000/v1 --wire-api chat --pick-model
+openmuse update
+```
+
+Choose **OpenMuse** in Orca for the native `openmuse serve` MSP transport. Editors using ACP can run `openmuse --acp`. These modes use the same native binary and require no separate adapter installation. Stock Muse remains a separate provider. To use a specific binary set `OPENMUSE_BIN` to its absolute path. `OPENMUSE_HOME` selects the persistent home outside portable mode.
+
+Each launch takes the visible, available generation IDs from the selected endpoint catalog, with no license checks. This permits any model exposed there. Restrict the endpoint itself if you need open weights exclusively. Start a new process to pick up catalog changes. Unknown IDs, including unlisted subagent selections, fail instead of falling back to Meta. Use an endpoint profile for authentication. The wrapper keeps the endpoint key in the bridge and gives Muse a process-specific loopback credential. It disables telemetry, feedback and built-in web tools. Tools and MCP servers can still make their own network requests.
+
+The bridge handles Muse catalog discovery and streams to the selected Responses endpoint by default. For Chat Completions use `wire_api = "chat"`. This adapter supports text, input images and function tools. It rejects unsupported input types and interrupted tool calls. A server must support the corresponding input, tool and reasoning options. Muse settings for each launch are temporary. Sessions live under `data/muse` inside the OpenMuse home.
+
 ## Orca IDE Integration (Forked Orca Only)
 
-> **Important:** Native Orca Chat integration and external harness model discovery (`openclaude`, `opencodex`, `--orca-models-json`, `ORCA_MODEL_CATALOG_FILE`, `OPENCLAUDE_PLUGINS`) **do not work with official upstream Orca (`stablyai/orca`)**. They require our forked Orca build: **[`evanq123/orca-extended`](https://github.com/evanq123/orca-extended)** (`fork/stable` branch).
+> **Important:** Native Orca Chat integration and external harness model discovery (`openclaude`, `opencodex`, `openmuse`, `--orca-models-json`, `ORCA_MODEL_CATALOG_FILE`, `OPENCLAUDE_PLUGINS`) **do not work with official upstream Orca (`stablyai/orca`)**. They require our forked Orca build: **[`evanq123/orca-extended`](https://github.com/evanq123/orca-extended)** (`fork/stable` branch).
 >
-> All 9 harnesses still work completely standalone in any terminal without Orca.
+> All 10 harnesses still work completely standalone in any terminal without Orca.
 
 ### How `evanq123/orca-extended` Integrates with `llm-harnesses`
 
@@ -412,7 +433,7 @@ Field reference:
 3. **External harness contracts implemented by these binaries:**
    - **Picker order** follows model family A–Z, then variant (including engine and precision), then host. Numbers sort naturally. The exact route ID breaks ties. Listing order does not change the saved selection or endpoint fallback. Native clients may apply their own ordering.
    - **Display names:** The shared picker uses the endpoint's human-readable name and optional engine and precision metadata. An empty or invalid name falls back to the route ID. Treat labels as display text and keep the exact provider-specific ID for selection and resume.
-   - **Model picker discovery:** `openclaude`, `opencodex`, `opencode`, `opencode2`, `qwencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`, and `vibe-acp` implement `--orca-models-json` (emitting `{"selected", "models"}` in each client's native wire-ID format). Orca can also use the native `omp models --json` command.
+   - **Model picker discovery:** `openmuse`, `openclaude`, `opencodex`, `opencode`, `opencode2`, `qwencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`, and `vibe-acp` implement `--orca-models-json` (emitting `{"selected", "models"}` in each client's native wire-ID format). Orca can also use the native `omp models --json` command.
    - **Terminal model and effort flags.** The `dsh`, `opencode` and `opencode2` wrappers include the optional top-level field `"capabilities":{"terminal_launch":{"model":true,"effort":true}}` in their picker JSON. Keep DSH model IDs intact, including JSON tuples such as `["llm","example"]`. OpenCode 2 requires a model with `--effort` (standalone users can also choose one with `--pick-model`).
    - To enable these overrides for Orca’s `dsh` and `opencode2` agents, set the execution host’s **Command** to the corresponding wrapper and include those agents in `ORCA_EXTERNAL_CATALOG_AGENTS`. Orca checks each requested flag against that terminal executable. A dedicated **Chat executable** grants no terminal capabilities. Stock commands and earlier wrappers still work without terminal overrides.
    - **Native Chat (ACP):** `openclaude --acp`, `opencodex --acp`, and `vibe-acp` speak Agent Client Protocol JSON-RPC over stdio directly to Orca Chat.
