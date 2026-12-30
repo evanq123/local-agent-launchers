@@ -42,11 +42,24 @@ pub fn start(
         .collect::<String>();
     let mut rows: Vec<_> = models.iter().collect();
     rows.sort_by_key(|m| m.id != selected);
-    let catalog = json!({"object":"list","data":rows.into_iter().map(|m|json!({
-      "id":m.id,"object":"model","metadata":{"muse-code":{
-        "is_hidden":false,"limit":{"context":m.context_window,"output":m.max_output_tokens}
-      }}
-    })).collect::<Vec<_>>()});
+    // Muse ignores undated rows when resolving a default, even for exec --list-models.
+    // The endpoint catalog has no release dates. Use a shared epoch sentinel strictly
+    // inside this process-local view so no model gains a recency preference.
+    let data: Vec<_> = rows
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "object": "model",
+                "metadata": {"muse-code": {
+                    "release_date": "1970-01-01",
+                    "is_hidden": false,
+                    "limit": {"context": m.context_window, "output": m.max_output_tokens}
+                }}
+            })
+        })
+        .collect();
+    let catalog = json!({"object": "list", "data": data});
     let routes = Arc::new(Routes {
         agent: api_agent(endpoint.generation_timeout_secs)?,
         endpoint,
@@ -264,6 +277,23 @@ mod tests {
             401
         );
         let credential = format!("Bearer {}", b.token);
+        let listing: Value = client
+            .get(&format!(
+                "{}/muse-code/models",
+                b.url.trim_end_matches("/v1")
+            ))
+            .set("Authorization", &credential)
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let rows = listing["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], id);
+        assert_eq!(
+            rows[0]["metadata"]["muse-code"]["release_date"],
+            "1970-01-01"
+        );
         let send = |model: &str| {
             let body = json!({
                 "model": model, "stream": true, "input": [],

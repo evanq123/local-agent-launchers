@@ -31,7 +31,14 @@ fn forbidden(args: &[String]) -> bool {
         } else if arg.starts_with("-c")
             || matches!(
                 arg.split('=').next(),
-                Some("--config" | "--fast" | "--reasoning-effort" | "--join" | "--listen")
+                Some(
+                    "--config"
+                        | "--api-key-stdin"
+                        | "--fast"
+                        | "--reasoning-effort"
+                        | "--join"
+                        | "--listen"
+                )
             )
         {
             return true;
