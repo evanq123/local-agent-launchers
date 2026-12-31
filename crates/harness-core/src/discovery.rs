@@ -152,8 +152,12 @@ fn default_ready() -> String {
 impl Catalog {
     // Validate before filtering so a duplicate offline or hidden ID cannot
     // accidentally grant a capability to another route with the same name.
-    fn validate_fast_modes(&mut self) {
-        if !self.models.iter().any(|m| m.fast_mode) {
+    fn validate_launch_capabilities(&mut self) {
+        if !self
+            .models
+            .iter()
+            .any(|m| m.fast_mode || m.reasoning.as_ref().is_some_and(|p| p.range.is_some()))
+        {
             return;
         }
         let mut seen = BTreeSet::new();
@@ -164,10 +168,14 @@ impl Catalog {
             }
         }
         for model in &mut self.models {
-            model.fast_mode &= self.gateway_status == "ready"
+            let trusted = self.gateway_status == "ready"
                 && model.is_available_generation()
                 && !model.id.trim().is_empty()
                 && !duplicates.contains(&model.id);
+            model.fast_mode &= trusted;
+            if !trusted && let Some(profile) = &mut model.reasoning {
+                profile.range = None;
+            }
         }
     }
 
@@ -354,6 +362,9 @@ pub(crate) fn discover_inventory(
             if !file.models.iter().any(|m| m.id == model.id) {
                 let mut hidden = model.clone();
                 hidden.fast_mode = false;
+                if let Some(profile) = &mut hidden.reasoning {
+                    profile.range = None;
+                }
                 file.models.push(hidden);
             }
         }
@@ -361,7 +372,7 @@ pub(crate) fn discover_inventory(
     let has_published = published.is_some();
     let mut cached = published.or(local);
     if let Some(catalog) = &mut cached {
-        catalog.validate_fast_modes();
+        catalog.validate_launch_capabilities();
         catalog.source = Some(if has_published { "file" } else { "cache" });
     }
 
@@ -385,7 +396,14 @@ pub(crate) fn discover_inventory(
         .map(|c| {
             c.models
                 .iter()
-                .map(|m| (m.id.clone(), m.clone()))
+                .cloned()
+                .map(|mut m| {
+                    // Only an explicit catalog can supply a missing range on a fresh listing.
+                    if !has_published && let Some(profile) = &mut m.reasoning {
+                        profile.range = None;
+                    }
+                    (m.id.clone(), m)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -511,7 +529,7 @@ pub(crate) fn discover_inventory(
         source: Some("live"),
         models,
     };
-    catalog.validate_fast_modes();
+    catalog.validate_launch_capabilities();
     if let Err(err) = cache_inventory(endpoint, paths, &catalog) {
         eprintln!("Warning: could not update model cache ({err})");
     }
@@ -582,13 +600,20 @@ fn normalize_http_model(
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| vec!["text".to_string()]);
 
-    let reasoning = caps
+    let declared_reasoning = caps
         .and_then(|c| c.get("reasoning"))
         .or_else(|| meta.and_then(|m| m.get("reasoning")))
-        .or_else(|| item.get("reasoning"))
+        .or_else(|| item.get("reasoning"));
+    let reasoning = declared_reasoning
         .and_then(|v| serde_json::from_value::<ReasoningProfile>(v.clone()).ok())
         .filter(|p| !p.is_empty())
-        .or_else(|| cached.and_then(|c| c.reasoning.clone()));
+        .or_else(|| {
+            let mut named = cached?.reasoning.clone()?;
+            if declared_reasoning.is_some() {
+                named.range = None;
+            }
+            Some(named)
+        });
 
     let sampling_defaults = caps
         .and_then(|c| c.get("sampling_defaults"))

@@ -53,10 +53,12 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
     let picker = args.first().is_some_and(|a| a == "--orca-models-json");
     let ctx = LaunchContext::load(NAME, if picker { &args[1..] } else { args }, true, true)?;
+    let exact_transport = ctx.allows_exact_effort();
     if picker {
         let models = ctx.discover(false)?.generation_models();
-        let payload =
-            build_orca_picker_payload(&models, None, str::to_owned, true).with_terminal_launch();
+        let payload = build_orca_picker_payload(&models, None, str::to_owned, true)
+            .with_terminal_launch()
+            .with_exact_terminal_effort(exact_transport);
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -139,17 +141,41 @@ pub fn run(args: &[String]) -> Result<i32> {
     {
         cmd.env("MUSE_DISABLE_APPROVAL_JUDGE", "1");
     }
+    let protocol = matches!(mode, "serve" | "acp");
+    let exact_terminal =
+        exact_transport && !protocol && !native.iter().any(|a| a == "--list-models");
     let mut models = ctx.launch_inventory(false)?;
+    if exact_terminal
+        && (ctx
+            .flags
+            .effort
+            .as_deref()
+            .is_some_and(|v| v.trim().parse::<u8>().is_ok())
+            || models.iter().any(|model| {
+                model
+                    .reasoning
+                    .as_ref()
+                    .and_then(|p| p.exact_range())
+                    .is_some()
+                    && ctx.flags.model.as_ref().is_none_or(|id| id == &model.id)
+            }))
+    {
+        models = ctx.launch_inventory(true)?;
+    }
     models.retain(|m| m.listed() && m.is_available_generation());
     harness_core::order::sort_for_display(&mut models);
-    let protocol = matches!(mode, "serve" | "acp");
     let saved = (!ctx.flags.pick_model)
         .then(|| models.iter().map(|m| m.id.clone()).min())
         .flatten();
-    let (selected, effort) =
-        ctx.select_model_with_effort(&mut models, saved.as_deref(), ctx.flags.pick_model)?;
+    let (selected, effort) = ctx.select_launch_model(
+        &mut models,
+        saved.as_deref(),
+        ctx.flags.pick_model,
+        exact_terminal,
+    )?;
+    let exact = effort.as_deref().and_then(|v| v.parse::<u8>().ok());
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let bridge = bridge::start(ctx.endpoint, auth, models, &selected)?;
+    let bridge = bridge::start(ctx.endpoint, auth, models, &selected, exact)?;
     let dir = cfg.path().join("muse");
     ensure_private_dir(&dir)?;
     write_json_pretty(
@@ -167,7 +193,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
     if !native.iter().any(|a| a == "--list-models") {
         cmd.arg("--model").arg(selected);
-        if let Some(level) = effort {
+        if let Some(level) = effort.filter(|_| exact.is_none()) {
             if protocol {
                 cmd.arg("-c")
                     .arg(format!("reasoning_effort={}", json!(level)));

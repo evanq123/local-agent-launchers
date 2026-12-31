@@ -22,7 +22,7 @@ use harness_core::platform::{
     current_env, ensure_private_dir, exec_replace, write_json_pretty, FileLock,
 };
 use harness_core::privacy::build_private_env;
-use harness_core::reasoning::resolve_effort;
+use harness_core::reasoning::resolve_launch_effort;
 use harness_core::{Error, Result};
 use serde_json::{json, Value};
 
@@ -92,6 +92,10 @@ fn qwen_capabilities(model: &ModelInfo, endpoint: &EndpointConfig, effort: Optio
     }
 
     if let Some(lvl) = effective {
+        if let Some(value) = effort.and_then(|eff| eff.parse::<u8>().ok()) {
+            result["generationConfig"]["samplingParams"]["reasoning_effort"] = json!(value);
+            return result;
+        }
         // Qwen Code can replace medium with the model default on the wire.
         // Keep the actual request in sync with the catalog's template controls.
         if lvl == "minimal" || (lvl == "medium" && effort.is_some()) {
@@ -340,7 +344,8 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             current.as_deref(),
             |id| format!("{id}(openai)"),
             true,
-        );
+        )
+        .with_exact_terminal_effort(ctx.allows_exact_effort());
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -397,10 +402,17 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     };
 
     let chosen = models.iter().find(|m| m.id == selected);
-    let resolved_eff = resolve_effort(
+    let resolved_eff = resolve_launch_effort(
         ctx.flags.effort.as_deref(),
         chosen.and_then(|m| m.reasoning.as_ref()),
         &selected,
+        force_refresh
+            && ctx.allows_exact_effort()
+            && !ctx
+                .flags
+                .passthrough
+                .iter()
+                .any(|arg| arg == "--acp" || arg == "--experimental-acp"),
     )?;
 
     configure(

@@ -47,6 +47,12 @@ pub enum ReasoningTransport {
     None,
 }
 
+impl ReasoningTransport {
+    pub fn allows_exact_effort(self) -> bool {
+        matches!(self, Self::Auto | Self::OpenaiEffort)
+    }
+}
+
 /// Extra discovery requests beyond the standard model list. Only query services
 /// explicitly enabled for this endpoint, as requests can include credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

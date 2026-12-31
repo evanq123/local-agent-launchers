@@ -313,6 +313,7 @@ fn reasoning_effort_passthrough_and_profile_validation() {
     opts.insert("low".into(), ReasoningOption::default());
     opts.insert("high".into(), ReasoningOption::default());
     let profile = ReasoningProfile {
+        range: None,
         default: Some("high".into()),
         options: opts,
     };
@@ -328,6 +329,81 @@ fn reasoning_effort_passthrough_and_profile_validation() {
         let err = resolve_effort(Some(level), Some(&misleading), "m").unwrap_err();
         assert!(err.to_string().contains("--fast"));
     }
+}
+
+#[test]
+fn exact_effort_requires_a_valid_range_and_an_opted_in_client() {
+    use harness_core::reasoning::{ReasoningProfile, resolve_launch_effort};
+    let mut wire = serde_json::json!({
+        "default": "high",
+        "options": {"none": {}, "high": {}},
+        "range": {
+            "min": 1, "max": 99, "step": 2, "default": 75, "disabled": 0,
+            "presets": {"none": 0, "high": 75}
+        }
+    });
+    let profile: ReasoningProfile = serde_json::from_value(wire.clone()).unwrap();
+    let resolve = |effort| resolve_launch_effort(effort, Some(&profile), "example", true);
+    for value in ["0", "1", "37", "63", "99", "high"] {
+        assert_eq!(resolve(Some(value)).unwrap().as_deref(), Some(value));
+    }
+    for value in ["-1", "1.5", "00", "38", "100", "101", "true"] {
+        assert!(resolve(Some(value)).is_err());
+    }
+    assert_eq!(resolve(None).unwrap().as_deref(), Some("75"));
+    assert_eq!(resolve(Some("default")).unwrap().as_deref(), Some("75"));
+    assert!(resolve_launch_effort(Some("37"), Some(&profile), "example", false).is_err());
+    assert!(resolve_launch_effort(Some("37"), None, "example", true).is_err());
+    for invalid in [
+        serde_json::json!(true),
+        serde_json::json!(0),
+        serde_json::json!(1.5),
+    ] {
+        wire["range"]["step"] = invalid;
+        let bad: ReasoningProfile = serde_json::from_value(wire.clone()).unwrap();
+        assert!(bad.exact_range().is_none());
+        assert!(resolve_launch_effort(Some("37"), Some(&bad), "example", true).is_err());
+        assert_eq!(
+            resolve_launch_effort(Some("high"), Some(&bad), "example", true)
+                .unwrap()
+                .as_deref(),
+            Some("high")
+        );
+    }
+}
+
+#[test]
+fn exact_effort_can_come_from_an_explicit_catalog_but_not_an_old_cache() {
+    let mut cfg = FixtureConfig::openai("fixture", None);
+    cfg.models_payload = Some(json!({"data":[{"id":"fixture"}]}));
+    let server = FixtureServer::start(cfg).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let file = tmp.path().join("catalog-for-fixture.json");
+    let ep = EndpointConfig {
+        base_url: server.base_url(),
+        auth: AuthConfig::None,
+        catalog_file: Some(file.display().to_string()),
+        ..Default::default()
+    };
+    let auth = resolve_auth(&ep, &paths).unwrap();
+    let row = json!({"id":"fixture","reasoning":{
+        "default":"low", "options":{"off":{},"low":{}},
+        "range":{"min":1,"max":100,"step":1,"disabled":0,"default":32,"presets":{"off":0,"low":32}}
+    }});
+    let exact = || {
+        let catalog =
+            discover_catalog(&ep, &auth, &ModelDefaults::default(), &[], &paths, true).unwrap();
+        let payload = build_orca_picker_payload(&catalog.models, None, str::to_owned, true)
+            .with_exact_terminal_effort(true);
+        payload.models[0].numeric_terminal_effort
+    };
+    fs::write(&file, json!({"models":[row]}).to_string()).unwrap();
+    assert!(exact());
+    fs::remove_file(&file).unwrap();
+    assert!(!exact());
+    fs::write(&file, json!({"models":[row,row]}).to_string()).unwrap();
+    assert!(!exact());
 }
 
 #[test]

@@ -397,6 +397,29 @@ Field reference:
 - `fast_mode` *(optional)* accepts only the boolean `true` as an opt-in. For example, `{"id":"example","fast_mode":true}` enables [fast mode](#requesting-fast-mode) for that ID. A direct `/models` row can advertise the same field. If a matching published entry exists, it must opt in and its catalog must be ready. An explicit live `false` or malformed value blocks the request on refresh. Discovery and ACP can use the existing catalog offline, so keep the published file up to date.
 - `sampling_defaults`, `auto_compact_threshold`, `claude_profile` *(all optional)*: per-model hints (can also be supplied locally via `[[model_overrides]]` in `config.toml`).
 
+### Exact reasoning effort
+
+OpenClaude, Qwen Code and OpenMuse support integer effort on terminal launches when the model advertises it. For example, use `openclaude --model example --effort 37` or `qwencode --model example --effort 63`. Zero disables thinking. The number measures effort independently of token counts. Unsupported requests fail instead of rounding to a preset.
+
+An endpoint can include the following object as `reasoning` on a model in its standard model list. The same shape works in optional catalog metadata.
+
+```json
+{
+  "default": "high",
+  "options": { "none": {}, "low": {}, "high": {} },
+  "range": {
+    "min": 1, "max": 100, "step": 1, "default": 75, "disabled": 0,
+    "presets": { "none": 0, "low": 50, "high": 75 }
+  }
+}
+```
+
+The range opts the route into exact integers for its supported APIs. OpenClaude sends `output_config.effort` on Messages and Qwen Code sends `reasoning_effort` on Chat Completions. OpenMuse sets `reasoning.effort` on Responses or `reasoning_effort` on Chat Completions for the selected model. The endpoint must honor those fields, including zero. Setting `reasoning_transport` to `none` or `chat-template-kwargs` disables numeric controls.
+
+The positive grid starts at `min`, ends at `max` and advances by `step`. Each named option has one preset. The two defaults must agree. Omission uses the advertised default. Refresh the catalog after changing a route.
+
+Only launchers with an exact terminal transport set `numeric_terminal_effort: true` in `--orca-models-json`. ACP and live model changes keep their named controls. Start a fresh terminal to change the exact value or route. OpenClaude sets the request override for the life of that process. Other clients and endpoints without this metadata keep their existing behavior.
+
 ## OpenMuse
 
 Install the standalone `openmuse` executable on PATH, then install its private Muse Code runtime. The umbrella command `llm-harnesses install openmuse` also installs the runtime. If an older wrapper bundle lacks the standalone command, add the OpenMuse executable from the same release. Self-update replaces existing managed commands only.

@@ -649,11 +649,13 @@ fn effort_args(level: &str, passthrough: &[String]) -> Vec<String> {
     let settings = passthrough.iter().take_while(|s| s.as_str() != "--")
         .any(|s| s == "--settings" || s.starts_with("--settings="));
     if !settings {
-        let enabled = !matches!(level, "none" | "off");
+        let enabled = !matches!(level, "none" | "off" | "0");
         args.push("--settings".into());
         args.push(json!({"alwaysThinkingEnabled": enabled}).to_string());
     }
-    if let Some(cli_eff) = to_claude_cli_effort(level) {
+    if level.parse::<u8>().is_err()
+        && let Some(cli_eff) = to_claude_cli_effort(level)
+    {
         args.push("--effort".into());
         args.push(cli_eff.into());
     }
@@ -686,7 +688,8 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
         let models = cat.generation_models();
         let home = ctx.paths.harness_home(HARNESS_NAME);
         let current = native_selection(&home);
-        let payload = build_fast_mode_picker_payload(&models, current.as_deref());
+        let payload = build_fast_mode_picker_payload(&models, current.as_deref())
+            .with_exact_terminal_effort(ctx.allows_exact_effort());
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -735,8 +738,12 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
     let mut models = ctx.launch_inventory(!acp)?;
     let saved = native_selection(&home);
-    let (selected, effort) =
-        ctx.select_model_with_effort(&mut models, saved.as_deref(), !acp && ctx.flags.pick_model)?;
+    let (selected, effort) = ctx.select_launch_model(
+        &mut models,
+        saved.as_deref(),
+        !acp && ctx.flags.pick_model,
+        !acp && ctx.allows_exact_effort(),
+    )?;
     let executable = executable?;
     let acp_runtime = if acp {
         Some((Node::resolve(">=22")?, install_acp(&ctx.paths)?))
@@ -763,6 +770,22 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
         .and_then(|m| m.reasoning.as_ref())
         .is_some_and(|profile| profile.options.contains_key("minimal"));
     preserve_minimal(&mut env, effort.as_deref(), supports_minimal);
+    let exact = effort.as_deref().and_then(|level| level.parse::<u8>().ok());
+    if let Some(value) = exact {
+        if env.contains_key("CLAUDE_CODE_EXTRA_BODY") {
+            return Err(Error::msg(
+                "Exact effort conflicts with CLAUDE_CODE_EXTRA_BODY.",
+            ));
+        }
+        env.insert(
+            "CLAUDE_CODE_EXTRA_BODY".into(),
+            json!({
+                "thinking":{"type":if value == 0 {"disabled"} else {"adaptive"}},
+                "output_config":{"effort":value}
+            })
+            .to_string(),
+        );
+    }
 
     if let Some((runtime, adapter)) = acp_runtime {
         env.insert("CLAUDE_CODE_EXECUTABLE".into(), executable.display().to_string());
@@ -780,6 +803,8 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
     let mut final_args = vec!["--plugin-dir".to_string(), plugin_dir.display().to_string()];
     if ctx.flags.fast {
         final_args.extend(["--model".into(), selected, "--fast-mode".into(), "on".into()]);
+    } else if exact.is_some() {
+        final_args.extend(["--model".into(), selected]);
     }
     if let Some(ref eff) = effort {
         env.insert("LLM_ROUTER_EFFORT".into(), eff.clone());

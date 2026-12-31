@@ -390,6 +390,7 @@ fn explicit_provider_owns_qualified_model_and_effort() {
 
     let mut local = ModelInfo::synthetic("vendor/model", &Default::default(), &[]);
     local.reasoning = Some(harness_core::reasoning::ReasoningProfile {
+        range: None,
         default: Some("low".into()),
         options: [("low".into(), Default::default())].into(),
     });

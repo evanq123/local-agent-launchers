@@ -25,6 +25,8 @@ pub struct OrcaPickerModel {
     pub context_window: u64,
     pub reasoning: serde_json::Value,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub numeric_terminal_effort: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fast_mode: bool,
 }
 
@@ -48,6 +50,14 @@ struct TerminalLaunch {
 }
 
 impl OrcaPickerPayload {
+    /// Numeric requests use --effort only at launch. ACP and live controls stay discrete.
+    pub fn with_exact_terminal_effort(mut self, enabled: bool) -> Self {
+        for model in &mut self.models {
+            model.numeric_terminal_effort = enabled && model.reasoning.get("range").is_some();
+        }
+        self
+    }
+
     /// Only wrappers that consume both flags on their interactive entry point opt in.
     pub fn with_terminal_launch(mut self) -> Self {
         self.capabilities = Some(OrcaCapabilities {
@@ -105,10 +115,17 @@ fn picker_payload(
             quant: m.quant.clone(),
             context_window: m.context_window,
             fast_mode: supports_fast && m.fast_mode,
+            numeric_terminal_effort: false,
             reasoning: m
                 .reasoning
                 .as_ref()
-                .and_then(|r| serde_json::to_value(r).ok())
+                .and_then(|r| {
+                    let mut value = serde_json::to_value(r).ok()?;
+                    if r.exact_range().is_none() {
+                        value.as_object_mut()?.remove("range");
+                    }
+                    Some(value)
+                })
                 .unwrap_or_else(|| serde_json::json!({})),
         })
         .collect();
@@ -204,6 +221,13 @@ pub struct LaunchContext {
 }
 
 impl LaunchContext {
+    pub fn allows_exact_effort(&self) -> bool {
+        self.endpoint
+            .compat
+            .reasoning_transport
+            .allows_exact_effort()
+    }
+
     pub fn load(
         harness: &str,
         raw_args: &[String],
@@ -278,6 +302,16 @@ impl LaunchContext {
         saved: Option<&str>,
         pick: bool,
     ) -> Result<(String, Option<String>)> {
+        self.select_launch_model(models, saved, pick, false)
+    }
+
+    pub fn select_launch_model(
+        &self,
+        models: &mut Vec<ModelInfo>,
+        saved: Option<&str>,
+        pick: bool,
+        exact_transport: bool,
+    ) -> Result<(String, Option<String>)> {
         let explicit = self.flags.model.as_deref();
         let requested = explicit.or(saved.filter(|_| !pick));
         if self.flags.fast
@@ -303,10 +337,11 @@ impl LaunchContext {
                 "Model '{selected}' does not advertise fast_mode: true. Omit --fast or choose a supported model."
             )));
         }
-        let effort = crate::reasoning::resolve_effort(
+        let effort = crate::reasoning::resolve_launch_effort(
             self.flags.effort.as_deref(),
             model.and_then(|m| m.reasoning.as_ref()),
             &selected,
+            exact_transport,
         )?;
         Ok((selected, effort))
     }

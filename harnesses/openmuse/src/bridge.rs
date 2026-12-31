@@ -23,6 +23,7 @@ struct Routes {
     auth: ResolvedAuth,
     local_auth: String,
     models: Vec<ModelInfo>,
+    exact_effort: Option<(String, u8)>,
     catalog: Value,
 }
 
@@ -31,6 +32,7 @@ pub fn start(
     auth: ResolvedAuth,
     models: Vec<ModelInfo>,
     selected: &str,
+    exact_effort: Option<u8>,
 ) -> Result<Bridge> {
     let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| Error::msg(e.to_string()))?);
     let url = format!("http://{}/v1", server.server_addr());
@@ -66,6 +68,7 @@ pub fn start(
         auth,
         local_auth: format!("Bearer {token}"),
         models,
+        exact_effort: exact_effort.map(|value| (selected.to_owned(), value)),
         catalog,
     });
     // Parallel subagents must be able to stream while a parent turn is in flight.
@@ -130,6 +133,15 @@ impl Routes {
         };
         if body["stream"] != true {
             return reject(req, 400, "Expected a streaming Responses request");
+        }
+        // Muse's native effort selector only understands presets. Scope the override to the launch model.
+        if let Some((id, value)) = &self.exact_effort
+            && id == &model.id
+        {
+            if !body["reasoning"].is_null() && !body["reasoning"].is_object() {
+                return reject(req, 400, "Expected a reasoning object");
+            }
+            body["reasoning"]["effort"] = json!(value);
         }
         let level = body["reasoning"]["effort"].as_str().map(str::to_owned);
         let transport = self.endpoint.compat.reasoning_transport;
@@ -263,7 +275,7 @@ mod tests {
         };
         let id = "host/model-one";
         let model = ModelInfo::synthetic(id, &ModelDefaults::default(), &[]);
-        let b = start(endpoint, auth, vec![model], id).unwrap();
+        let b = start(endpoint, auth, vec![model], id, None).unwrap();
         let client = api_agent(5).unwrap();
         let url = format!("{}/responses", b.url);
         assert_eq!(
