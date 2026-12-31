@@ -631,6 +631,48 @@ fn preserve_minimal(env: &mut BTreeMap<String, String>, effort: Option<&str>, ad
     }
 }
 
+fn apply_exact_effort(
+    env: &mut BTreeMap<String, String>,
+    effort: Option<&str>,
+) -> Result<Option<u8>> {
+    let exact = effort.and_then(|level| level.parse::<u8>().ok());
+    if let Some(value) = exact {
+        if env.contains_key("CLAUDE_CODE_EXTRA_BODY") {
+            return Err(Error::msg(
+                "Exact effort conflicts with CLAUDE_CODE_EXTRA_BODY.",
+            ));
+        }
+        env.insert(
+            "CLAUDE_CODE_EXTRA_BODY".into(),
+            json!({
+                "thinking":{"type":if value == 0 {"disabled"} else {"adaptive"}},
+                "output_config":{"effort":value}
+            })
+            .to_string(),
+        );
+    }
+    Ok(exact)
+}
+
+#[test]
+fn messages_effort_is_numeric_without_a_competing_cli_preset() {
+    for (value, mode) in [(0, "disabled"), (37, "adaptive"), (100, "adaptive")] {
+        let mut env = BTreeMap::new();
+        let level = value.to_string();
+        assert_eq!(
+            apply_exact_effort(&mut env, Some(&level)).unwrap(),
+            Some(value)
+        );
+        let body: Value = serde_json::from_str(&env["CLAUDE_CODE_EXTRA_BODY"]).unwrap();
+        assert_eq!(body["output_config"]["effort"], value);
+        assert_eq!(body["thinking"]["type"], mode);
+        assert!(!effort_args(&level, &[]).iter().any(|arg| arg == "--effort"));
+        let before = env.clone();
+        assert!(apply_exact_effort(&mut env, Some("63")).is_err());
+        assert_eq!(env, before);
+    }
+}
+
 #[test]
 fn minimal_override_is_scoped_to_an_advertised_launch() {
     let mut env = BTreeMap::new();
@@ -770,22 +812,7 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
         .and_then(|m| m.reasoning.as_ref())
         .is_some_and(|profile| profile.options.contains_key("minimal"));
     preserve_minimal(&mut env, effort.as_deref(), supports_minimal);
-    let exact = effort.as_deref().and_then(|level| level.parse::<u8>().ok());
-    if let Some(value) = exact {
-        if env.contains_key("CLAUDE_CODE_EXTRA_BODY") {
-            return Err(Error::msg(
-                "Exact effort conflicts with CLAUDE_CODE_EXTRA_BODY.",
-            ));
-        }
-        env.insert(
-            "CLAUDE_CODE_EXTRA_BODY".into(),
-            json!({
-                "thinking":{"type":if value == 0 {"disabled"} else {"adaptive"}},
-                "output_config":{"effort":value}
-            })
-            .to_string(),
-        );
-    }
+    let exact = apply_exact_effort(&mut env, effort.as_deref())?;
 
     if let Some((runtime, adapter)) = acp_runtime {
         env.insert("CLAUDE_CODE_EXECUTABLE".into(), executable.display().to_string());

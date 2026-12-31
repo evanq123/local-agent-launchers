@@ -7,6 +7,52 @@ use harness_core::paths::HarnessPaths;
 use qwencode_harness::{configure, native_selection};
 
 #[test]
+fn exact_effort_follows_the_selected_model_and_clears_after_switching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let home = paths.harness_home("qwencode");
+    let models = ["a", "b"].map(|id| {
+        let mut model = ModelInfo::synthetic(id, &ModelDefaults::default(), &[]);
+        model.reasoning = Some(
+            serde_json::from_value(serde_json::json!({
+                "default": "high",
+                "options": {"none": {}, "high": {}},
+                "range": {"min":1, "max":100, "step":1, "disabled":0, "default":75,
+                          "presets":{"none":0, "high":75}}
+            }))
+            .unwrap(),
+        );
+        model
+    });
+    for (id, level) in [("a", 37), ("b", 0), ("a", 100)] {
+        configure(
+            &home,
+            &models,
+            Some(id),
+            Some(&level.to_string()),
+            &EndpointConfig::default(),
+            &CloudPolicy::default(),
+            &paths,
+        )
+        .unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap();
+        let rows = settings["modelProviders"]["llm"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let active = rows.iter().find(|row| row["id"] == id).unwrap();
+        let other = rows.iter().find(|row| row["id"] != id).unwrap();
+        let params = &active["generationConfig"]["samplingParams"];
+        assert_eq!(params["reasoning_effort"], level);
+        assert!(params.get("chat_template_kwargs").is_none());
+        assert!(
+            other["generationConfig"]["samplingParams"]
+                .get("reasoning_effort")
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn explicit_medium_keeps_named_and_numeric_controls_in_sync() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = HarnessPaths::from_root(tmp.path());

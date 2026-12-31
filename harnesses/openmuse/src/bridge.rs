@@ -263,6 +263,54 @@ fn flatten(tools: &Value) -> Option<Vec<Value>> {
 mod tests {
     use super::*;
     use harness_core::config::ModelDefaults;
+
+    #[test]
+    fn exact_override_is_numeric_and_isolated_on_both_api_routes() {
+        for (wire_api, level) in [(WireApi::Responses, 37), (WireApi::Chat, 0)] {
+            let upstream = Server::http("127.0.0.1:0").unwrap();
+            let endpoint = EndpointConfig {
+                base_url: format!("http://{}/v1", upstream.server_addr()),
+                wire_api,
+                ..Default::default()
+            };
+            let models = ["chosen", "other"]
+                .map(|id| ModelInfo::synthetic(id, &ModelDefaults::default(), &[]))
+                .to_vec();
+            let auth = ResolvedAuth { bearer_token: None };
+            let bridge = start(endpoint, auth, models, "chosen", Some(level)).unwrap();
+            let client = api_agent(5).unwrap();
+            let capture = thread::spawn(move || {
+                for (model, expected) in [("chosen", json!(level)), ("other", json!("low"))] {
+                    let mut req = upstream
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                    let (route, effort) = match wire_api {
+                        WireApi::Responses => ("/v1/responses", &body["reasoning"]["effort"]),
+                        WireApi::Chat => ("/v1/chat/completions", &body["reasoning_effort"]),
+                    };
+                    assert_eq!(req.url(), route);
+                    assert_eq!(body["model"], model);
+                    assert_eq!(effort, &expected);
+                    req.respond(Response::empty(400)).unwrap();
+                }
+            });
+            for id in ["chosen", "other"] {
+                let response = client
+                    .post(&format!("{}/responses", bridge.url))
+                    .set("Authorization", &format!("Bearer {}", bridge.token))
+                    .send_json(json!({"model":id, "stream":true, "input":[], "tools":[],
+                                      "reasoning":{"effort":"low"}}))
+                    .unwrap_err()
+                    .into_response()
+                    .unwrap();
+                assert_eq!(response.status(), 400);
+            }
+            capture.join().unwrap();
+        }
+    }
+
     #[test]
     fn authenticates_locally_and_restricts_forwarding_to_catalog() {
         let upstream = Server::http("127.0.0.1:0").unwrap();
