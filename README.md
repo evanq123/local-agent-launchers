@@ -285,6 +285,7 @@ All 10 harnesses launch **unmodified upstream releases** (zero source forks, zer
 
 - **`dsh` / `dsh-web` (`@deepseek-ai/dsh`)**
   - Uses DSH's native `cordis.patch.yml` configuration layer inside `~/.dsh` via delimited managed blocks (preserving any external hooks). Disables DeepSeek telemetry, session-log uploads, and registry probes; gates DeepSeek cloud routes on `CloudPolicy`.
+  - For DSH basic compaction, the launcher adjusts headroom per destination when the installed plugin supports it. The 0.3.0 policy leaves at least half of the post-completion budget for history. The 0.4.0 policy only adjusts small windows that can still fit the native summary minimum. A custom `compaction-basic` entry in the home patch takes precedence. The launcher leaves request output limits and history intact. If a switch fails, check the execution host's DSH version and model limits, then reselect the previous model.
   - Bare `dsh` retains DSH's native CLI behavior; `dsh-web` launches the local Web UI (`dsh web`).
 
 - **`hermes` (`NousResearch/hermes-agent`)**
@@ -301,6 +302,8 @@ All 10 harnesses launch **unmodified upstream releases** (zero source forks, zer
 Use `llm-harnesses catalog` to browse available models. A matching published file or a saved snapshot works offline. The `source` field identifies `file`, `cache` or `live`. Saved lists report `gateway_status` as `published` or `cached` instead of claiming live availability. A failed `catalog --refresh` exits nonzero and preserves the previous snapshot.
 
 The default discovery request is `GET /v1/models`. Set `metadata` inside an endpoint table to enable extra requests only on a trusted server. They send the same headers and credentials as the model list. Overriding the URL with a different address disables these probes.
+
+On refresh, a positive integer `max_input_tokens` on a model row supplies the context size when explicit context fields and supplemental limits are absent. The output limit is separate. Model overrides still win. Use `llm-harnesses catalog --refresh` to replace a stale snapshot.
 
 | Value | Additional requests |
 |---|---|
