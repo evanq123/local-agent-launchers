@@ -622,6 +622,27 @@ pub fn install_acp(paths: &HarnessPaths) -> Result<PathBuf> {
     Ok(adapter_bin)
 }
 
+// Claude's CLI rounds minimal to low. Preserve the wire value only for
+// endpoints that explicitly advertise minimal. Never edit saved settings.
+fn preserve_minimal(env: &mut BTreeMap<String, String>, effort: Option<&str>, advertised: bool) {
+    if advertised && effort == Some("minimal") {
+        env.entry("CLAUDE_CODE_EXTRA_BODY".into())
+            .or_insert_with(|| json!({"output_config": {"effort": "minimal"}}).to_string());
+    }
+}
+
+#[test]
+fn minimal_override_is_scoped_to_an_advertised_launch() {
+    let mut env = BTreeMap::new();
+    preserve_minimal(&mut env, Some("minimal"), false);
+    preserve_minimal(&mut env, Some("low"), true);
+    preserve_minimal(&mut env, None, true);
+    assert!(env.is_empty());
+    preserve_minimal(&mut env, Some("minimal"), true);
+    let body: Value = serde_json::from_str(&env["CLAUDE_CODE_EXTRA_BODY"]).unwrap();
+    assert_eq!(body, json!({"output_config": {"effort": "minimal"}}));
+}
+
 fn effort_args(level: &str, passthrough: &[String]) -> Vec<String> {
     let mut args = Vec::new();
     // Thinking and effort are separate controls. Preserve native settings documents.
@@ -737,6 +758,11 @@ pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
         &ctx.cloud,
         &ctx.paths,
     )?;
+
+    let supports_minimal = models.iter().find(|m| m.id == selected)
+        .and_then(|m| m.reasoning.as_ref())
+        .is_some_and(|profile| profile.options.contains_key("minimal"));
+    preserve_minimal(&mut env, effort.as_deref(), supports_minimal);
 
     if let Some((runtime, adapter)) = acp_runtime {
         env.insert("CLAUDE_CODE_EXECUTABLE".into(), executable.display().to_string());

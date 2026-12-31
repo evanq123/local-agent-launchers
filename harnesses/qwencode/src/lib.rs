@@ -92,13 +92,16 @@ fn qwen_capabilities(model: &ModelInfo, endpoint: &EndpointConfig, effort: Optio
     }
 
     if let Some(lvl) = effective {
-        if lvl == "minimal" {
-            result["generationConfig"]["samplingParams"]["reasoning_effort"] = json!("minimal");
-        } else if lvl == "none" {
+        // Qwen Code can replace medium with the model default on the wire.
+        // Keep the actual request in sync with the catalog's template controls.
+        if lvl == "minimal" || (lvl == "medium" && effort.is_some()) {
+            result["generationConfig"]["samplingParams"]["reasoning_effort"] = json!(lvl);
+        }
+        if lvl == "none" {
             result["generationConfig"]["reasoning"] = json!(false);
         } else if lvl == "thinking" {
             result["generationConfig"]["reasoning"] = json!({});
-        } else {
+        } else if lvl != "minimal" {
             result["generationConfig"]["reasoning"] = json!({"effort": lvl});
         }
         if use_chat_template

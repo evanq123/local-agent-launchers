@@ -7,6 +7,30 @@ use harness_core::paths::HarnessPaths;
 use qwencode_harness::{configure, native_selection};
 
 #[test]
+fn explicit_medium_keeps_named_and_numeric_controls_in_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let home = paths.harness_home("qwencode");
+    let mut model = ModelInfo::synthetic("example", &ModelDefaults::default(), &[]);
+    model.reasoning = Some(serde_json::from_value(serde_json::json!({
+        "default": "high",
+        "options": {
+            "medium": {"chat_template_kwargs": {"reasoning_effort": 62}},
+            "high": {"chat_template_kwargs": {"reasoning_effort": 75}}
+        }
+    })).unwrap());
+    configure(&home, &[model], Some("example"), Some("medium"),
+              &EndpointConfig::default(), &CloudPolicy::default(), &paths).unwrap();
+    let data: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap();
+    let generation = &data["modelProviders"]["llm"][0]["generationConfig"];
+    assert_eq!(generation["reasoning"]["effort"], "medium");
+    let params = &generation["samplingParams"];
+    assert_eq!(params["reasoning_effort"], "medium");
+    assert_eq!(params["chat_template_kwargs"]["reasoning_effort"], 62);
+}
+
+#[test]
 fn qwencode_applies_universal_timeouts_without_sparks_prefix_hack() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = HarnessPaths::from_root(tmp.path());
