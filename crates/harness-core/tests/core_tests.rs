@@ -496,6 +496,121 @@ fn endpoint_exclusions_apply_to_cached_and_live_catalogs() {
 }
 
 #[test]
+fn basic_input_limit_fills_only_missing_context_and_survives_cache_round_trip() {
+    use harness_core::config::MetadataMode;
+    for metadata in [MetadataMode::None, MetadataMode::Litellm] {
+        let mut cfg = FixtureConfig::openai("chat", None);
+        cfg.models_payload = Some(json!({"data": [
+            {"id":"chat","max_input_tokens":1048576,"max_output_tokens":65536},
+            {"id":"explicit","context_window":262144,"max_input_tokens":8192},
+            {"id":"rich","max_input_tokens":8192},
+            {"id":"context","max_input_tokens":8192},
+            {"id":"override","max_input_tokens":8192},
+            {"id":"zero","max_input_tokens":0},
+            {"id":"negative","max_input_tokens":-1},
+            {"id":"fraction","max_input_tokens":1.5},
+            {"id":"string","max_input_tokens":"1048576"},
+            {"id":"boolean","max_input_tokens":true},
+            {"id":"absent"}
+        ]}));
+        cfg.metadata.insert(
+            "/v1/model/info".into(),
+            json!({"data":[
+                {"model_name":"chat","model_info":{"max_input_tokens":"bad"}},
+                {"model_name":"rich","model_info":{"max_input_tokens":524288}},
+                {"model_name":"context","model_info":{"context_window":262144,"max_input_tokens":65536}}
+            ]}),
+        );
+        let server = FixtureServer::start(cfg).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = HarnessPaths::from_root(tmp.path());
+        let ep = EndpointConfig {
+            metadata,
+            base_url: server.base_url(),
+            auth: AuthConfig::None,
+            ..Default::default()
+        };
+        let auth = resolve_auth(&ep, &paths).unwrap();
+        let defaults = ModelDefaults::default();
+        let overrides = [ModelOverrideRule {
+            pattern: "override".into(),
+            context_window: Some(16384),
+            ..Default::default()
+        }];
+        for refresh in [true, false] {
+            let cat = discover_catalog(&ep, &auth, &defaults, &overrides, &paths, refresh).unwrap();
+            assert_eq!(cat.source, Some(if refresh { "live" } else { "cache" }));
+            let model = |id: &str| cat.models.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(model("chat").context_window, 1048576);
+            assert_eq!(model("chat").max_output_tokens, 65536);
+            assert_eq!(model("explicit").context_window, 262144);
+            assert_eq!(
+                model("rich").context_window,
+                if metadata == MetadataMode::None {
+                    8192
+                } else {
+                    524288
+                }
+            );
+            assert_eq!(
+                model("context").context_window,
+                if metadata == MetadataMode::None {
+                    8192
+                } else {
+                    262144
+                }
+            );
+            assert_eq!(model("override").context_window, 16384);
+            for id in ["zero", "negative", "fraction", "string", "boolean", "absent"] {
+                assert_eq!(model(id).context_window, defaults.context_window);
+            }
+        }
+    }
+}
+
+#[test]
+fn refresh_replaces_stale_context_but_keeps_it_if_input_limit_is_invalid() {
+    let mut cfg = FixtureConfig::openai("chat", None);
+    cfg.models_payload = Some(json!({"data":[
+        {"id":"chat","max_input_tokens":1048576,"max_output_tokens":65536},
+        {"id":"invalid","max_input_tokens":0}
+    ]}));
+    let server = FixtureServer::start(cfg).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let ep = EndpointConfig {
+        metadata: harness_core::config::MetadataMode::Litellm,
+        base_url: server.base_url(),
+        auth: AuthConfig::None,
+        ..Default::default()
+    };
+    let auth = resolve_auth(&ep, &paths).unwrap();
+    let defaults = ModelDefaults::default();
+    let previous = [ModelOverrideRule {
+        pattern: "*".into(),
+        context_window: Some(32768),
+        ..Default::default()
+    }];
+    discover_catalog(&ep, &auth, &defaults, &previous, &paths, true).unwrap();
+    let refreshed = discover_catalog(&ep, &auth, &defaults, &[], &paths, true).unwrap();
+    assert_eq!(refreshed.models[0].context_window, 1048576);
+    assert_eq!(refreshed.models[0].max_output_tokens, 65536);
+    assert_eq!(refreshed.models[1].context_window, 32768);
+
+    let snapshot = fs::read_dir(paths.cache_dir.join("catalogs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(snapshot, "{").unwrap();
+    let rebuilt = discover_catalog(&ep, &auth, &defaults, &[], &paths, false).unwrap();
+    assert_eq!(rebuilt.source, Some("live"));
+    assert_eq!(rebuilt.models[0].context_window, 1048576);
+    assert_eq!(rebuilt.models[1].context_window, defaults.context_window);
+}
+
+#[test]
 fn metadata_prefers_versioned_route_and_falls_back_for_missing_or_invalid_data() {
     let info = |limit: u64| json!({
         "data": [{"model_name": "chat", "model_info": {"max_output_tokens": limit}}]

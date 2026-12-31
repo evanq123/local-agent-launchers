@@ -559,9 +559,12 @@ fn normalize_http_model(
         item.get("meta")
             .and_then(|m| m.get("n_ctx_train"))
             .and_then(|v| v.as_u64()),
+        meta.and_then(|m| m.get("context_window")).and_then(Value::as_u64),
         meta.and_then(|m| m.get("max_input_tokens")).and_then(|v| v.as_u64()),
         meta.and_then(|m| m.get("max_tokens")).and_then(|v| v.as_u64()),
         llamacpp_ctx,
+        // Some basic listings expose only an input limit. Never add the output allowance.
+        item.get("max_input_tokens").and_then(Value::as_u64),
         cached.map(|c| c.context_window),
     ])
     .unwrap_or(defaults.context_window);
