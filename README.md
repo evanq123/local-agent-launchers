@@ -1,8 +1,8 @@
 # Local Agent Launchers (`llm-harnesses`)
 
-Standalone, cross-platform Rust launchers, installers, and config adapters for local-first coding harnesses — decoupled from any specific gateway, model family, or host hardware.
+Standalone Rust launchers, installers and configuration adapters for ten coding clients. Run them in a terminal or connect an ACP host to a supported client. The launchers need no source checkout, desktop application or companion service.
 
-Use your own gateway or inference server on **Linux, macOS, and Windows**. Choose a harness that matches the [APIs your endpoint serves](#gateway-compatibility).
+Choose an inference endpoint on **Linux, macOS, and Windows**. Choose a harness that matches the [APIs your endpoint serves](#endpoint-compatibility).
 
 For browser automation, see the optional [Playwright CLI skill and MCP server](tools/playwright/README.md). Run `llm-harnesses install playwright` for a private runtime and headless browser on Linux x64 (glibc), Apple silicon or Windows x64.
 
@@ -16,6 +16,7 @@ Each crate in [`harnesses/`](harnesses/) builds into its own **standalone native
 |---|---|---|---|
 | [`harnesses/openclaude`](harnesses/openclaude) | `openclaude` | Official Anthropic Claude Code binary | None *(Node >=22 only for `--acp`)* |
 | [`harnesses/opencodex`](harnesses/opencodex) | `opencodex` | Official OpenAI Codex GitHub release | None *(Node >=22 only for `--acp`)* |
+| [`harnesses/openmuse`](harnesses/openmuse) | `openmuse` | Official Meta Muse Code stable binary | None |
 | [`harnesses/opencode`](harnesses/opencode) | `opencode`, `opencode2` | Official `@opencode/cli` **v2** native binary | **None** *(direct tarball download)* |
 | [`harnesses/omp`](harnesses/omp) | `omp` | Official `can1357/oh-my-pi` GitHub binary | None |
 | [`harnesses/qwencode`](harnesses/qwencode) | `qwencode`, `qwen` | Official `@qwen-code/qwen-code` (npm) | Node.js + npm |
@@ -23,9 +24,9 @@ Each crate in [`harnesses/`](harnesses/) builds into its own **standalone native
 | [`harnesses/dsh`](harnesses/dsh) | `dsh`, `dsh-web` | Official `@deepseek-ai/dsh` (npm) | Node.js + npm |
 | [`harnesses/vibe`](harnesses/vibe) | `vibe`, `vibe-acp` | Official `mistral-vibe` (PyPI) | `uv` |
 | [`harnesses/hermes`](harnesses/hermes) | `hermes` | Official `NousResearch/hermes-agent` (GitHub) | `uv` + `git` |
-| [`cli`](cli) | `llm-harnesses` | Optional umbrella CLI for all 9 harnesses | None |
+| [`cli`](cli) | `llm-harnesses` | Optional umbrella CLI for all 10 harnesses | None |
 
-All 9 harnesses run **unmodified upstream releases** (no forks to maintain). Every `<harness> update` verifies checksums/integrity, validates against a built-in loopback HTTP fixture, and atomically activates the new release while retaining the previous version for instant `<harness> rollback`.
+All 10 harnesses run **unmodified upstream releases** (no forks to maintain). Every `<harness> update` verifies checksums/integrity, validates against a built-in loopback HTTP fixture, and atomically activates the new release while retaining the previous version for instant `<harness> rollback`.
 
 ## Updating the wrappers
 
@@ -68,17 +69,18 @@ openclaude update     # updates to latest upstream release safely
 openclaude rollback   # restores previous working release immediately
 ```
 
-## Gateway compatibility
+## Endpoint compatibility
 
-Set `base_url` to the OpenAI-compatible API prefix, usually ending in `/v1`. The harnesses use `GET /v1/models` for discovery unless a matching catalog is available. Generation requires the corresponding route below.
+Set `base_url` to the OpenAI-compatible API prefix, usually ending in `/v1`. The harnesses use `GET /v1/models` for discovery unless a matching catalog is available. Generation requires a compatible service implementing the corresponding route below.
 
-| Harness | Gateway API for generation |
+| Harness | API for generation |
 |---|---|
 | OpenClaude | Anthropic Messages (`/v1/messages`) |
 | OpenCodex | OpenAI Responses (`/v1/responses`) |
+| OpenMuse | Streaming Responses or Chat Completions with streaming tool calls |
 | OpenCode, Qwen Code, Pi, OMP, DSH, Hermes, Vibe | OpenAI Chat Completions (`/v1/chat/completions`) |
 
-For a shared gateway, OpenClaude derives its root by removing the final `/v1`. For a separate Messages prefix, set `anthropic_base_url` on the endpoint to the trusted root before `/v1/messages`. Both URLs use the same endpoint credential.
+For a shared endpoint, OpenClaude derives its root by removing the final `/v1`. For a separate Messages prefix, set `anthropic_base_url` on the endpoint to the trusted root before `/v1/messages`. Both URLs use the same endpoint credential.
 
 A Chat Completions-only server needs gateway-side translation for OpenClaude and current OpenCodex. The wrappers pass through legacy `wire_api = "chat"` for older clients. [Current Codex](https://developers.openai.com/codex/config-reference/) accepts only `responses`. No specific gateway distribution or local translation service is required.
 
@@ -101,22 +103,64 @@ openclaude config init   # or: llm-harnesses config init
 
 See [`examples/config.example.toml`](examples/config.example.toml) for named endpoints, keyless/env/file auth, model capability overrides (glob patterns), and opt-in cloud providers.
 
+### Checking an endpoint
+
+```sh
+llm-harnesses doctor
+llm-harnesses doctor --endpoint team --json
+llm-harnesses catalog --endpoint team --refresh
+```
+
+`doctor` checks the selected profile and credential source, queries the live model list and reports missing runtime files, broken installations and invalid profile references. It omits addresses, credentials, paths, model IDs and server messages. It does not run clients, check runtime versions, change profiles or send inference requests. A successful listing can also come from a public endpoint. Unauthenticated `OPTIONS` requests check whether the generation routes advertise POST. An unknown result is inconclusive.
+
+Exit code 0 means no check failed. Missing optional clients and an unsupported model list are reported separately. Exit code 1 indicates a failed check, and 2 indicates invalid arguments or configuration.
+
+### Choosing a model without discovery
+
+On servers returning 404, 405 or 501 for `GET /v1/models`, check the API prefix first. Supply a matching catalog or give the launcher an exact model ID and opt in for this launch.
+
+```sh
+opencodex --endpoint team --model example --allow-unknown-model
+```
+
+The launcher uses configured model defaults for an unlisted ID. It does not publish that entry to the shared cache, infer Fast support or bypass explicit exclusions, known unavailability or provider restrictions. An authentication failure, server error, malformed response or failed connection during discovery stops the launch. Clients may save the selected ID in their own settings.
+
+### Requesting fast mode
+
+For `openclaude` and `opencodex`, put `"fast_mode": true` on each [catalog model](#optional-catalogjson-format) that supports a faster service tier. Both launchers include that field on the corresponding `--orca-models-json` row. Other rows and other launchers omit it. A model name, a reasoning profile or a gateway URL never enables the flag.
+
+```sh
+openclaude --model example --fast
+opencodex --model example --fast --effort high
+openclaude --acp --model example --fast --effort high
+opencodex --acp --model example --fast
+```
+
+Use `--acp` first for ACP. The wrapper validates the exact launch model before starting the client. Fast requests for unknown, ambiguous, unavailable and unsupported models fail even with `--allow-unknown-model`. Speed and reasoning are independent. `--effort fast` is an error. To disable reasoning where supported, use `--effort none` or `--effort off`.
+
+| Launcher | Terminal request | ACP request |
+|---|---|---|
+| OpenClaude | `--fast-mode on` | The pinned v1 adapter passes the same flag through SDK `extraArgs` |
+| OpenCodex | `-c 'service_tier="fast"'` | `CODEX_CONFIG` sets `service_tier` to `"fast"` |
+
+The request applies to this launch only. The wrappers leave saved speed preferences alone. OpenCodex also records the model's supported tiers in its generated model list. Upstream clients and endpoints can decline or ignore the request, and usage charges can differ. The wrapper does not retry with another model or lower effort. Later in-session model changes follow the native client's rules.
+
 ### Custom endpoint headers
 
-Set literal, **nonsecret** HTTP headers on a named endpoint. All nine wrappers send them during model discovery and use each client's native settings for generation. The separate Messages URL, when configured, receives the same headers and credential. Only configure trusted destinations.
+Set literal, **nonsecret** HTTP headers on a named endpoint. All ten wrappers send them during model discovery and apply them to generation. The separate Messages URL, when configured, receives the same headers and credential. Only configure trusted destinations.
 
 ```toml
 [endpoints.team]
 base_url = "https://gateway.example.com/v1"
 anthropic_base_url = "https://gateway.example.com/anthropic"
-auth = { mode = "file", path = ".runtime/credentials/team/key" }
+auth = { mode = "file", path = "team-key" }
 
 [endpoints.team.headers]
 X-Workload = "interactive"
 X-Project = "example"
 ```
 
-Select the profile with `--endpoint team`. Relative credential paths resolve from the wrapper config directory, with the legacy workspace root checked first if configured. A different base URL supplied at launch clears profile headers, explicit profile authentication and the separate Messages URL. Discovery caches are separated by header values.
+Select the profile with `--endpoint team`. Relative paths for keys and catalogs resolve from the launcher configuration directory. A different base URL supplied at launch clears profile headers, explicit profile authentication and the separate Messages URL. Discovery caches are separated by header values.
 
 Clients can save these headers in generated settings. Keep keys in the separate `auth` file (mode `0600` in a `0700` directory). Use letters, digits and hyphens for names and single-line printable ASCII values. The wrappers reject case-insensitive duplicates, reserved authentication and transport headers, surrounding whitespace, dollar signs and leading `!` to prevent native clients from interpreting values as variables or commands.
 
@@ -133,14 +177,15 @@ By default Rust uses native roots on macOS and Windows and bundled public roots 
 
 With both files populated you can remove the three launcher exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `REQUESTS_CA_BUNDLE` for these wrappers. First check an uncached gateway request, public downloads and a turn from each client. Keep the bundle current when public or private roots change. See the [disposable smoke checks](docs/portable-home.md#smoke-checks).
 
-## Home Directories (Native Defaults + Isolated OpenClaude & OpenCodex)
+## Home Directories (Native Defaults + Isolated OpenClaude, OpenCodex and OpenMuse)
 
-Each harness uses its standard home directory so your existing configs, extensions, and sessions work seamlessly — **except `openclaude` and `opencodex`**, which use dedicated directories so they never conflict with official `~/.claude` or `~/.codex` installations:
+Each harness uses its standard home directory so your existing configs, extensions, and sessions work seamlessly — **except `openclaude`, `opencodex` and `openmuse`**, which use dedicated directories so they never conflict with stock client installations:
 
 | Harness | Default Home / Config Path | Notes |
 |---|---|---|
 | `openclaude` | `~/.openclaude` | Dedicated `CLAUDE_CONFIG_DIR` (never touches `~/.claude`) |
 | `opencodex` | `~/.opencodex` | Dedicated `CODEX_HOME` (never touches `~/.codex`) |
+| `openmuse` | `~/.openmuse` | Private sessions and cache, isolated launch configuration |
 | `opencode` / `opencode2` | `~/.config/opencode` | Native OpenCode 2 config (`$XDG_CONFIG_HOME/opencode`) |
 | `pi` | `~/.pi/agent` | Native Pi dir (respects `$PI_CODING_AGENT_DIR`) |
 | `omp` | `~/.omp/agent` | Native Oh My Pi dir (separate from `~/.pi/agent`) |
@@ -161,7 +206,16 @@ For an explicit choice set `LLM_HARNESS_NODE` to a stable path ending in `node` 
 
 ## Opt-In Cloud Providers (Local-Only by Default)
 
-By default (`[cloud] mode = "none"`), all harnesses strip cloud vendor API keys and disable built-in cloud catalogs so only your configured local endpoint is reachable. **Vendor telemetry (`OTEL_*`, analytics, auto-updaters) is always disabled**, even when cloud providers are opted in.
+The default `[cloud] mode = "none"` filters vendor credentials and configures the selected endpoint. This is a launch policy. The endpoint may itself be remote, and native tools, plugins and saved logins can have network access. The wrappers request telemetry opt-outs even when cloud providers are enabled.
+
+### Keeping native settings
+
+The launchers check saved providers and roles before changing managed settings. If a profile conflicts with the policy and the client cannot filter it at runtime, the launcher stops and keeps the file. Allow only the providers you intend to use, or set `LLM_HARNESS_HOME` to a separate absolute path and run `llm-harnesses install <harness>` there. Keep that environment variable set for subsequent launches. This separate home starts without your original sessions or credentials.
+
+- Qwen keeps folder trust and enforced authentication. Incompatible authentication settings stop the launch.
+- Pi, OMP, Hermes and Vibe preserve compatible native providers and reject conflicting saved routes. Review saved fallback roles as well as the default model. Vibe respects unmarked model restrictions, including lists from older launchers.
+- OpenCode filters providers at runtime and checks the selected endpoint before attaching credentials. DSH keeps settings outside its managed blocks.
+- Existing configuration files can be reformatted, and YAML comments may be lost on write. These checks cannot restore settings removed before this update.
 
 Opt in globally, per harness, or per session:
 
@@ -193,7 +247,7 @@ pi --allow-cloud all
 
 ## Per-Harness Details & Differences from Upstream
 
-All 9 harnesses launch **unmodified upstream releases** (zero source forks, zero binary patches). Each wrapper adds endpoint wiring, telemetry opt-outs, safe checksum/fixture-gated updates, and a few harness-specific integrations where upstream tools need help with local models:
+All 10 harnesses launch **unmodified upstream releases** (zero source forks, zero binary patches). Each wrapper adds endpoint wiring, telemetry opt-outs, safe checksum/fixture-gated updates, and a few harness-specific integrations where upstream tools need help with local models:
 
 - **`openclaude` (Claude Code)**
   - Uses dedicated `~/.openclaude` (`CLAUDE_CONFIG_DIR`) so it never touches official `~/.claude`.
@@ -240,23 +294,40 @@ All 9 harnesses launch **unmodified upstream releases** (zero source forks, zero
   - Installs cross-platform via `uv tool install` with zero source patches, shipping both `vibe` and `vibe-acp`.
   - Edits `~/.vibe/config.toml` in place so user settings (`enable_mcp`, approval modes, custom keys) are preserved, while wiring local models, setting `utility_models = active` in local-only mode (so titles/suggestions use your local model instead of Mistral cloud), and enforcing `VIBE_DISABLE_EXTERNAL_MONITORING=1`.
 
-## Gateway Integration
+## Endpoint configuration
 
-### Discovery & Auth
+### Model discovery
 
-- **Model discovery:** Harnesses query standard `GET /v1/models` and optionally enrich metadata from `/v1/model/info` (falling back to `/model/info`) and `/props`. Set `compat.exclude_models` in an endpoint profile to hide model IDs using case-insensitive `*` and `?` patterns. This applies to live and cached results and published catalogs. Removing a pattern restores cached entries without a refresh. If an endpoint doesn't advertise context windows, modalities, or reasoning tiers, fallbacks from `[defaults]` and optional glob rules in `[[model_overrides]]` apply cleanly (see [`examples/config.example.toml`](examples/config.example.toml)).
-- **Authentication (`auth.mode`):**
-  - `auto` *(default)*: checks `LLM_GATEWAY_API_KEY` / `LLM_API_KEY` → `LLM_GATEWAY_KEY_FILE` → `~/.config/llm-harnesses/gateway-key` → falls back to keyless mode for local servers like Ollama or llama.cpp.
+Use `llm-harnesses catalog` to browse available models. A matching published file or a saved snapshot works offline. The `source` field identifies `file`, `cache` or `live`. Saved lists report `gateway_status` as `published` or `cached` instead of claiming live availability. A failed `catalog --refresh` exits nonzero and preserves the previous snapshot.
+
+The default discovery request is `GET /v1/models`. Set `metadata` inside an endpoint table to enable extra requests only on a trusted server. They send the same headers and credentials as the model list. Overriding the URL with a different address disables these probes.
+
+| Value | Additional requests |
+|---|---|
+| `"none"` (default) | None |
+| `"litellm"` | `/v1/model/info`, falling back to `/model/info` |
+| `"llamacpp"` | `/props` |
+| `"all"` | Both groups |
+
+If the service publishes visibility rules or limits only through LiteLLM metadata, use `metadata = "litellm"` or supply a matching published catalog. Set `compat.exclude_models` to block IDs with case-insensitive `*` and `?` patterns. Model defaults and glob overrides are shown in [the example configuration](examples/config.example.toml).
+
+### Authentication
+
+Starting in 0.6.0, the launcher ignores `LLM_HARNESSES_ROOT` and old checkout configuration and key files. Use the standard `config.toml` or a portable [launcher home](docs/portable-home.md). Put key files in private storage and use absolute paths or paths relative to that configuration directory. Existing explicit file profiles with absolute paths require no changes.
+
+- Select authentication with `auth.mode`.
+  - `auto` (default) checks `LLM_GATEWAY_API_KEY`, `LLM_API_KEY`, `LLM_GATEWAY_KEY_FILE`, then the configured gateway key file. Automatic credentials apply only to the default profile at its configured URL. Other profiles using `auto` are keyless. Bind each additional profile with its own `env` or `file` setting.
   - `none` (keyless), `env` (`var = "..."`), or `file` (`path = "..."`, owner-only `0600` on Unix).
 - **Environment overrides:**
   - `LLM_ENDPOINT` — select a named `[endpoints.<name>]` profile from `config.toml`
   - `LLM_GATEWAY_URL` / `LLM_BASE_URL` — override the active endpoint base URL
-  - `LLM_GATEWAY_API_KEY` / `LLM_API_KEY` / `LLM_GATEWAY_KEY_FILE` — override bearer authentication
+  - Changing a URL with `--base-url` or the environment drops stored authentication, custom headers and a separate Messages endpoint. For a trusted override, use `--api-key-env DESTINATION_KEY` with a variable containing that destination's key. Never put a secret on the command line.
+  - `LLM_GATEWAY_KEY_FILE` participates in automatic lookup only. It cannot override `none` or replace a named profile credential. Nested router refreshes reuse the selected key only within the original launcher, profile and endpoint URLs.
   - `LLM_CATALOG_FILE` / `ORCA_MODEL_CATALOG_FILE` — optional pre-published `catalog.json` fast-path cache (see schema below)
 
 ### Optional `catalog.json` Format
 
-You **do not need** a `catalog.json` file — by default every harness discovers models directly over HTTP via `GET /v1/models`.
+A published catalog is optional. The launchers can discover models directly over HTTP or accept an explicit launch model on services without discovery.
 
 However, standard OpenAI `/v1/models` payloads rarely include context windows, output caps, multimodal capabilities, or model-specific reasoning options. If you run a gateway or script that aggregates multiple inference backends (or want instant offline model discovery without hitting `/v1/models` on every picker open), you can publish a `catalog.json` file and point `catalog_file` (in `config.toml`) or `LLM_CATALOG_FILE` / `ORCA_MODEL_CATALOG_FILE` at it.
 
@@ -264,7 +335,7 @@ Starting with 0.5.1, an optional boolean `catalog_visible` on a model row, its `
 
 New IDs default to visible. Conflicting live flags favor `false`. Missing or malformed flags retain the last known preference for that endpoint until a fresh boolean changes it. A successful discovery replaces the inventory, dropping removed IDs. The shared cache contains listed rows only. A private lookup scoped to the endpoint URL and headers preserves hidden metadata for exact matches. Neither stale nor unavailable models can be selected using `--allow-unknown-model`.
 
-> **URL scoping:** A `catalog.json` file is only used when its `gateway_url` matches the active endpoint's `base_url`. If you point a harness at a different `--base-url` or `--endpoint`, the mismatched catalog file is automatically ignored and live `/v1/models` discovery runs instead.
+Set `gateway_url` on published catalogs to bind them to one endpoint. Mismatched URLs are ignored. Files without a URL inherit the selected endpoint.
 
 Example `catalog.json`:
 
@@ -323,13 +394,55 @@ Field reference:
 - `name`, `available` *(default `true`)*, `kind` (`"generation"` | `"embedding"` | `"rerank"`, default `"generation"` — coding harnesses automatically filter to available `"generation"` models).
 - `context_window` *(default `131072`)*, `max_output_tokens` *(default `16384`)*, `input_modalities` *(default `["text"]`)*.
 - `reasoning` *(optional)*: `{ "default": "<tier>", "options": { "<tier>": { "description": "...", "chat_template_kwargs": { ... } } } }`. Omit for non-reasoning models or standard OpenAI `reasoning_effort` passthrough.
+- `fast_mode` *(optional)* accepts only the boolean `true` as an opt-in. For example, `{"id":"example","fast_mode":true}` enables [fast mode](#requesting-fast-mode) for that ID. A direct `/models` row can advertise the same field. If a matching published entry exists, it must opt in and its catalog must be ready. An explicit live `false` or malformed value blocks the request on refresh. Discovery and ACP can use the existing catalog offline, so keep the published file up to date.
 - `sampling_defaults`, `auto_compact_threshold`, `claude_profile` *(all optional)*: per-model hints (can also be supplied locally via `[[model_overrides]]` in `config.toml`).
+
+### Exact reasoning effort
+
+OpenClaude, Qwen Code and OpenMuse support integer effort on terminal launches when the model advertises it. For example, use `openclaude --model example --effort 37` or `qwencode --model example --effort 63`. Zero disables thinking. The number measures effort independently of token counts. Unsupported requests fail instead of rounding to a preset.
+
+An endpoint can include the following object as `reasoning` on a model in its standard model list. The same shape works in optional catalog metadata.
+
+```json
+{
+  "default": "high",
+  "options": { "none": {}, "low": {}, "high": {} },
+  "range": {
+    "min": 1, "max": 100, "step": 1, "default": 75, "disabled": 0,
+    "presets": { "none": 0, "low": 50, "high": 75 }
+  }
+}
+```
+
+The range opts the route into exact integers for its supported APIs. OpenClaude sends `output_config.effort` on Messages and Qwen Code sends `reasoning_effort` on Chat Completions. OpenMuse sets `reasoning.effort` on Responses or `reasoning_effort` on Chat Completions for the selected model. The endpoint must honor those fields, including zero. Setting `reasoning_transport` to `none` or `chat-template-kwargs` disables numeric controls.
+
+The positive grid starts at `min`, ends at `max` and advances by `step`. Each named option has one preset. The two defaults must agree. Omission uses the advertised default. Refresh the catalog after changing a route.
+
+Only launchers with an exact terminal transport set `numeric_terminal_effort: true` in `--orca-models-json`. ACP and live model changes keep their named controls. Start a fresh terminal to change the exact value or route. OpenClaude sets the request override for the life of that process. Other clients and endpoints without this metadata keep their existing behavior.
+
+## OpenMuse
+
+Install the standalone `openmuse` executable on PATH, then install its private Muse Code runtime. The umbrella command `llm-harnesses install openmuse` also installs the runtime. If an older wrapper bundle lacks the standalone command, add the OpenMuse executable from the same release. Self-update replaces existing managed commands only.
+
+```sh
+openmuse install
+openmuse --orca-models-json
+openmuse --endpoint team --model example --effort high
+openmuse --base-url http://127.0.0.1:8000/v1 --wire-api chat --pick-model
+openmuse update
+```
+
+Choose **OpenMuse** in Orca for the native `openmuse serve` MSP transport. Editors using ACP can run `openmuse --acp`. These modes use the same native binary and require no separate adapter installation. Stock Muse remains a separate provider. To use a specific binary set `OPENMUSE_BIN` to its absolute path. `OPENMUSE_HOME` selects the persistent home outside portable mode.
+
+Each launch takes the visible, available generation IDs from the selected endpoint catalog, with no license checks. This permits any model exposed there. Restrict the endpoint itself if you need open weights exclusively. Start a new process to pick up catalog changes. Unknown IDs, including unlisted subagent selections, fail instead of falling back to Meta. Use an endpoint profile for authentication. The wrapper keeps the endpoint key in the bridge and gives Muse a process-specific loopback credential. It disables telemetry, feedback and built-in web tools. Tools and MCP servers can still make their own network requests.
+
+The bridge handles Muse catalog discovery and streams to the selected Responses endpoint by default. For Chat Completions use `wire_api = "chat"`. This adapter supports text, input images and function tools. It rejects unsupported input types and interrupted tool calls. A server must support the corresponding input, tool and reasoning options. Muse settings for each launch are temporary. Sessions live under `data/muse` inside the OpenMuse home.
 
 ## Orca IDE Integration (Forked Orca Only)
 
-> **Important:** Native Orca Chat integration and external harness model discovery (`openclaude`, `opencodex`, `--orca-models-json`, `ORCA_MODEL_CATALOG_FILE`, `OPENCLAUDE_PLUGINS`) **do not work with official upstream Orca (`stablyai/orca`)**. They require our forked Orca build: **[`evanq123/orca-extended`](https://github.com/evanq123/orca-extended)** (`fork/stable` branch).
+> **Important:** Native Orca Chat integration and external harness model discovery (`openclaude`, `opencodex`, `openmuse`, `--orca-models-json`, `ORCA_MODEL_CATALOG_FILE`, `OPENCLAUDE_PLUGINS`) **do not work with official upstream Orca (`stablyai/orca`)**. They require our forked Orca build: **[`evanq123/orca-extended`](https://github.com/evanq123/orca-extended)** (`fork/stable` branch).
 >
-> All 9 harnesses still work completely standalone in any terminal without Orca.
+> All 10 harnesses still work completely standalone in any terminal without Orca.
 
 ### How `evanq123/orca-extended` Integrates with `llm-harnesses`
 
@@ -341,7 +454,11 @@ Field reference:
    ```
    Mistral Vibe ships its own `vibe-acp` binary automatically when you run `vibe install`.
 3. **External harness contracts implemented by these binaries:**
-   - **Model picker discovery:** `openclaude`, `opencodex`, `opencode`, `qwencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`, and `vibe-acp` implement `--orca-models-json` (emitting `{"selected", "models"}` in each client's native wire-ID format). Orca can also use the native `omp models --json` command.
+   - **Picker order** follows model family A–Z, then variant (including engine and precision), then host. Numbers sort naturally. The exact route ID breaks ties. Listing order does not change the saved selection or endpoint fallback. Native clients may apply their own ordering.
+   - **Display names:** The shared picker uses the endpoint's human-readable name and optional engine and precision metadata. An empty or invalid name falls back to the route ID. Treat labels as display text and keep the exact provider-specific ID for selection and resume.
+   - **Model picker discovery:** `openmuse`, `openclaude`, `opencodex`, `opencode`, `opencode2`, `qwencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`, and `vibe-acp` implement `--orca-models-json` (emitting `{"selected", "models"}` in each client's native wire-ID format). Orca can also use the native `omp models --json` command.
+   - **Terminal model and effort flags.** The `dsh`, `opencode` and `opencode2` wrappers include the optional top-level field `"capabilities":{"terminal_launch":{"model":true,"effort":true}}` in their picker JSON. Keep DSH model IDs intact, including JSON tuples such as `["llm","example"]`. OpenCode 2 requires a model with `--effort` (standalone users can also choose one with `--pick-model`).
+   - To enable these overrides for Orca’s `dsh` and `opencode2` agents, set the execution host’s **Command** to the corresponding wrapper and include those agents in `ORCA_EXTERNAL_CATALOG_AGENTS`. Orca checks each requested flag against that terminal executable. A dedicated **Chat executable** grants no terminal capabilities. Stock commands and earlier wrappers still work without terminal overrides.
    - **Native Chat (ACP):** `openclaude --acp`, `opencodex --acp`, and `vibe-acp` speak Agent Client Protocol JSON-RPC over stdio directly to Orca Chat.
    - **Environment hooks recognized by `evanq123/orca-extended`:**
      - `ORCA_MODEL_CATALOG_FILE` — optional gateway catalog JSON shared with Orca's model picker

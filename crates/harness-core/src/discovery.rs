@@ -1,6 +1,6 @@
 //! Universal model discovery: OpenAI /v1/models + optional enrichers + URL-scoped cache + overrides.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::auth::ResolvedAuth;
-use crate::config::{EndpointConfig, ModelDefaults, ModelOverrideRule};
+use crate::config::{EndpointConfig, MetadataMode, ModelDefaults, ModelOverrideRule};
 use crate::http_client::get_json_with_headers;
 use crate::paths::HarnessPaths;
 use crate::platform::{FileLock, write_json_pretty};
@@ -29,6 +29,10 @@ pub struct ModelInfo {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
     #[serde(default = "default_true")]
     pub available: bool,
     /// A listing preference, independent of whether an exact ID is usable.
@@ -46,6 +50,13 @@ pub struct ModelInfo {
     pub input_modalities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningProfile>,
+    /// An explicit capability of this exact route, never a launch default.
+    #[serde(
+        default,
+        deserialize_with = "fast_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub fast_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_defaults: Option<BTreeMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +69,10 @@ pub struct ModelInfo {
 
 fn optional_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
     Ok(Value::deserialize(d)?.as_bool())
+}
+
+fn fast_opt_in<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(optional_bool(d)? == Some(true))
 }
 
 fn default_true() -> bool {
@@ -74,6 +89,14 @@ fn default_modalities() -> Vec<String> {
 }
 
 impl ModelInfo {
+    pub fn display_name(&self) -> &str {
+        match self.name.trim() {
+            "" => &self.id,
+            name if name.chars().any(char::is_control) => &self.id,
+            name => name,
+        }
+    }
+
     pub fn is_available_generation(&self) -> bool {
         self.available && !self.stale && self.kind == ModelKind::Generation
     }
@@ -86,6 +109,8 @@ impl ModelInfo {
         let mut model = Self {
             id: id.to_string(),
             name: id.to_string(),
+            engine: None,
+            quant: None,
             available: true,
             catalog_visible: None,
             stale: false,
@@ -94,6 +119,7 @@ impl ModelInfo {
             max_output_tokens: defaults.max_output_tokens,
             input_modalities: vec!["text".to_string()],
             reasoning: None,
+            fast_mode: false,
             sampling_defaults: None,
             auto_compact_threshold: None,
             claude_profile: None,
@@ -112,6 +138,9 @@ pub struct Catalog {
     pub gateway_url: String,
     #[serde(default = "default_ready")]
     pub gateway_status: String,
+    /// Assigned on read so a persisted response cannot claim to be live.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     #[serde(default)]
     pub models: Vec<ModelInfo>,
 }
@@ -121,6 +150,35 @@ fn default_ready() -> String {
 }
 
 impl Catalog {
+    // Validate before filtering so a duplicate offline or hidden ID cannot
+    // accidentally grant a capability to another route with the same name.
+    fn validate_launch_capabilities(&mut self) {
+        if !self
+            .models
+            .iter()
+            .any(|m| m.fast_mode || m.reasoning.as_ref().is_some_and(|p| p.range.is_some()))
+        {
+            return;
+        }
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for model in &self.models {
+            if !seen.insert(&model.id) {
+                duplicates.insert(model.id.clone());
+            }
+        }
+        for model in &mut self.models {
+            let trusted = self.gateway_status == "ready"
+                && model.is_available_generation()
+                && !model.id.trim().is_empty()
+                && !duplicates.contains(&model.id);
+            model.fast_mode &= trusted;
+            if !trusted && let Some(profile) = &mut model.reasoning {
+                profile.range = None;
+            }
+        }
+    }
+
     pub fn generation_models(&self) -> Vec<ModelInfo> {
         self.models
             .iter()
@@ -138,7 +196,8 @@ fn now_epoch() -> f64 {
 }
 
 fn normalize_url_key(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+    // Paths may be case-sensitive tenant identifiers on the same host.
+    url.trim().trim_end_matches('/').to_string()
 }
 
 /// Only reuse a published `catalog.json` if its `gateway_url` matches the active endpoint
@@ -235,6 +294,7 @@ fn cache_inventory(endpoint: &EndpointConfig, paths: &HarnessPaths, catalog: &Ca
         updated_at: catalog.updated_at,
         gateway_url: catalog.gateway_url.clone(),
         gateway_status: catalog.gateway_status.clone(),
+        source: None,
         models: hidden,
     };
     write_json_pretty(&lookup, &part, 0o600)?;
@@ -250,9 +310,24 @@ pub fn discover_catalog(
     paths: &HarnessPaths,
     force_refresh: bool,
 ) -> Result<Catalog> {
-    let mut catalog = discover_inventory(endpoint, auth, defaults, overrides, paths, force_refresh)?;
+    let req = if force_refresh { InventoryRequest::Refresh } else { InventoryRequest::Browse };
+    let mut catalog = discover_inventory(endpoint, auth, defaults, overrides, paths, req)?;
+    if let Some(source @ ("cache" | "file")) = catalog.source
+        && catalog.gateway_status == "ready"
+    {
+        catalog.gateway_status = if source == "cache" { "cached" } else { "published" }.into();
+    }
     catalog.models.retain(ModelInfo::listed);
     Ok(catalog)
+}
+
+/// A refresh is a live check. Browsing may use a snapshot. Only an explicit
+/// launch can supply a model when the service lacks a model listing route.
+#[derive(Clone, Copy)]
+pub(crate) enum InventoryRequest<'a> {
+    Browse,
+    Refresh,
+    Launch { refresh: bool, manual: Option<&'a str> },
 }
 
 pub(crate) fn discover_inventory(
@@ -261,7 +336,7 @@ pub(crate) fn discover_inventory(
     defaults: &ModelDefaults,
     overrides: &[ModelOverrideRule],
     paths: &HarnessPaths,
-    force_refresh: bool,
+    request: InventoryRequest<'_>,
 ) -> Result<Catalog> {
     let url = endpoint.normalized_base_url();
     // The published file can itself be our public projection. In that case
@@ -285,11 +360,21 @@ pub(crate) fn discover_inventory(
         // An externally published picker may already omit the hidden routes.
         for model in cache.models.iter().filter(|m| !m.listed()) {
             if !file.models.iter().any(|m| m.id == model.id) {
-                file.models.push(model.clone());
+                let mut hidden = model.clone();
+                hidden.fast_mode = false;
+                if let Some(profile) = &mut hidden.reasoning {
+                    profile.range = None;
+                }
+                file.models.push(hidden);
             }
         }
     }
-    let cached = published.or(local);
+    let has_published = published.is_some();
+    let mut cached = published.or(local);
+    if let Some(catalog) = &mut cached {
+        catalog.validate_launch_capabilities();
+        catalog.source = Some(if has_published { "file" } else { "cache" });
+    }
 
     // Keep the cache complete so changing filters also works offline.
     let filtered = |mut catalog: Catalog| {
@@ -300,7 +385,9 @@ pub(crate) fn discover_inventory(
         });
         catalog
     };
-    if !force_refresh && let Some(catalog) = cached {
+    if matches!(request, InventoryRequest::Browse | InventoryRequest::Launch { refresh: false, .. })
+        && let Some(catalog) = cached
+    {
         return Ok(filtered(catalog));
     }
 
@@ -309,7 +396,14 @@ pub(crate) fn discover_inventory(
         .map(|c| {
             c.models
                 .iter()
-                .map(|m| (m.id.clone(), m.clone()))
+                .cloned()
+                .map(|mut m| {
+                    // Only an explicit catalog can supply a missing range on a fresh listing.
+                    if !has_published && let Some(profile) = &mut m.reasoning {
+                        profile.range = None;
+                    }
+                    (m.id.clone(), m)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -318,17 +412,64 @@ pub(crate) fn discover_inventory(
     let timeout = endpoint.discovery_timeout_secs;
     let get = |path: &str, seconds| get_json_with_headers(path, bearer, seconds, &endpoint.headers);
 
-    let live_result = (|| -> Result<Catalog> {
-        let listing = get(&format!("{url}/models"), timeout)?;
-        let rows = listing
-            .get("data")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| Error::msg("Endpoint /models returned an invalid payload (expected data array)"))?;
+    let listing = match get(&format!("{url}/models"), timeout) {
+        Ok(value) => value,
+        Err(failure) => {
+            let status = failure.status;
+            if let Some(code @ (404 | 405 | 501)) = status {
+                if let InventoryRequest::Launch { manual, .. } = request {
+                    // A known inventory still constrains model availability. A published file
+                    // can supply discovery for a service which only implements inference.
+                    if (has_published || manual.is_some()) && let Some(cat) = cached {
+                        return Ok(filtered(cat));
+                    }
+                    if let Some(id) = manual {
+                        // Never cache synthetic models or infer premium capabilities.
+                        return Ok(Catalog {
+                            updated_at: 0.0,
+                            gateway_url: url,
+                            gateway_status: "unverified".into(),
+                            source: Some("explicit"),
+                            models: vec![ModelInfo::synthetic(id, defaults, overrides)],
+                        });
+                    }
+                }
+                return Err(Error::msg(format!(
+                    "Model discovery is unsupported (HTTP {code}). Check the API prefix, configure a catalog, or launch with --model ID --allow-unknown-model."
+                )));
+            }
+            let detail = match status {
+                Some(401) => "Authentication failed (HTTP 401). Check the endpoint credential.".to_owned(),
+                Some(403) => "Access denied (HTTP 403). Check model-list permissions.".to_owned(),
+                Some(code) => format!("Model listing failed (HTTP {code})."),
+                None => failure.error.to_string(),
+            };
+            let hint = if cached.is_some() { " Use the catalog command without --refresh to browse the saved list." } else { "" };
+            return Err(Error::msg(format!("Cannot discover models. {detail}{hint}")));
+        }
+    };
+    let rows = listing
+        .get("data")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| Error::msg("Endpoint /models returned an invalid payload (expected data array)"))?;
 
-        let root_base = url.strip_suffix("/v1").unwrap_or(&url);
+    if rows.iter().any(|row| row.get("id").and_then(Value::as_str)
+        .is_none_or(|id| id.trim().is_empty() || id.chars().any(char::is_control)))
+    {
+        return Err(Error::msg("Endpoint /models returned an invalid payload (expected model IDs)"));
+    }
+    if let InventoryRequest::Launch { manual: Some(id), .. } = request
+        && !rows.iter().any(|row| row["id"].as_str() == Some(id))
+        && cached.as_ref().is_some_and(|cat| cat.models.iter().any(|m| m.id == id && !m.is_available_generation()))
+    {
+        return Err(Error::msg("The requested model is unavailable for generation."));
+    }
 
-        // Best-effort optional enrichers (LiteLLM /model/info, llama.cpp /props).
-        let mut litellm_info: BTreeMap<String, Value> = BTreeMap::new();
+    let root_base = url.strip_suffix("/v1").unwrap_or(&url);
+
+    // Best-effort optional enrichers (LiteLLM /model/info, llama.cpp /props).
+    let mut litellm_info: BTreeMap<String, Value> = BTreeMap::new();
+    if matches!(endpoint.metadata, MetadataMode::Litellm | MetadataMode::All) {
         let legacy_base = (root_base != url).then_some(root_base);
         for base in std::iter::once(url.as_str()).chain(legacy_base) {
             let Ok(resp) = get(&format!("{base}/model/info"), timeout.min(2)) else {
@@ -349,58 +490,50 @@ pub(crate) fn discover_inventory(
                 break;
             }
         }
-
-        let llamacpp_ctx: Option<u64> = get(&format!("{root_base}/props"), timeout.min(2))
-            .ok()
-            .and_then(|v| {
-                v.get("default_generation_settings")
-                    .and_then(|g| g.get("n_ctx"))
-                    .and_then(|n| n.as_u64())
-            })
-            .filter(|&n| n > 0);
-
-        let mut models = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(id) = row.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let mut m = normalize_http_model(
-                id,
-                row,
-                litellm_info.get(id),
-                cached_by_id.get(id),
-                llamacpp_ctx,
-                defaults,
-            );
-            apply_overrides(&mut m, overrides);
-            models.push(m);
-        }
-
-        let catalog = Catalog {
-            updated_at: now_epoch(),
-            gateway_url: url.clone(),
-            gateway_status: "ready".to_string(),
-            models,
-        };
-        if let Err(err) = cache_inventory(endpoint, paths, &catalog) {
-            eprintln!("Warning: could not update model cache ({err})");
-        }
-        Ok(catalog)
-    })();
-
-    match live_result {
-        Ok(cat) => Ok(filtered(cat)),
-        Err(err) => {
-            if let Some(fallback) = cached {
-                Ok(filtered(fallback))
-            } else {
-                Err(Error::msg(format!(
-                    "Cannot discover models from {} ({err}). Check endpoint URL or pass --model with --allow-unknown-model.",
-                    url
-                )))
-            }
-        }
     }
+    let llamacpp_ctx = matches!(endpoint.metadata, MetadataMode::LlamaCpp | MetadataMode::All)
+        .then(|| get(&format!("{root_base}/props"), timeout.min(2)).ok())
+        .flatten()
+        .and_then(|v| {
+            v.get("default_generation_settings")
+                .and_then(|g| g.get("n_ctx"))
+                .and_then(|n| n.as_u64())
+        })
+        .filter(|&n| n > 0);
+
+    let mut models = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row["id"].as_str().expect("validated model ID");
+        let prior = cached_by_id.get(id);
+        let mut m = normalize_http_model(
+            id,
+            row,
+            litellm_info.get(id),
+            prior,
+            llamacpp_ctx,
+            defaults,
+        );
+        // A matching published entry can enrich a plain /models row
+        // or veto an opt-in. Never carry a prior HTTP opt-in forward.
+        if let Some(entry) = prior.filter(|_| has_published) {
+            m.fast_mode = entry.fast_mode && (row.get("fast_mode").is_none() || m.fast_mode);
+        }
+        apply_overrides(&mut m, overrides);
+        models.push(m);
+    }
+
+    let mut catalog = Catalog {
+        updated_at: now_epoch(),
+        gateway_url: url.clone(),
+        gateway_status: "ready".to_string(),
+        source: Some("live"),
+        models,
+    };
+    catalog.validate_launch_capabilities();
+    if let Err(err) = cache_inventory(endpoint, paths, &catalog) {
+        eprintln!("Warning: could not update model cache ({err})");
+    }
+    Ok(filtered(catalog))
 }
 
 fn normalize_http_model(
@@ -467,13 +600,20 @@ fn normalize_http_model(
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| vec!["text".to_string()]);
 
-    let reasoning = caps
+    let declared_reasoning = caps
         .and_then(|c| c.get("reasoning"))
         .or_else(|| meta.and_then(|m| m.get("reasoning")))
-        .or_else(|| item.get("reasoning"))
+        .or_else(|| item.get("reasoning"));
+    let reasoning = declared_reasoning
         .and_then(|v| serde_json::from_value::<ReasoningProfile>(v.clone()).ok())
         .filter(|p| !p.is_empty())
-        .or_else(|| cached.and_then(|c| c.reasoning.clone()));
+        .or_else(|| {
+            let mut named = cached?.reasoning.clone()?;
+            if declared_reasoning.is_some() {
+                named.range = None;
+            }
+            Some(named)
+        });
 
     let sampling_defaults = caps
         .and_then(|c| c.get("sampling_defaults"))
@@ -490,6 +630,15 @@ fn normalize_http_model(
         })
         .or_else(|| cached.and_then(|c| c.auto_compact_threshold));
 
+    let detail = |key| {
+        [meta, item.get("model_info"), Some(item), caps]
+            .into_iter()
+            .flatten()
+            .filter_map(|source| source.get(key).and_then(Value::as_str))
+            .map(str::trim)
+            .find(|s| !s.is_empty() && s.len() <= 180 && !s.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
     let name = meta
         .and_then(|m| m.get("display_name"))
         .and_then(|v| v.as_str())
@@ -524,6 +673,8 @@ fn normalize_http_model(
     ModelInfo {
         id: id.to_string(),
         name,
+        engine: detail("engine"),
+        quant: detail("quant").or_else(|| detail("quantization")),
         available,
         catalog_visible: catalog_visible.or_else(|| cached.and_then(|m| m.catalog_visible)),
         stale: false,
@@ -532,6 +683,7 @@ fn normalize_http_model(
         max_output_tokens: max_out,
         input_modalities: modalities,
         reasoning,
+        fast_mode: item.get("fast_mode").and_then(Value::as_bool) == Some(true),
         sampling_defaults,
         auto_compact_threshold,
         claude_profile: cached.and_then(|c| c.claude_profile.clone()),
@@ -585,6 +737,23 @@ pub fn apply_overrides(model: &mut ModelInfo, overrides: &[ModelOverrideRule]) {
 mod availability_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fast_mode_requires_a_fresh_boolean_opt_in() {
+        let model = |row: Value, cached: Option<&ModelInfo>| {
+            normalize_http_model("chat", &row, None, cached, None, &ModelDefaults::default())
+        };
+        let opted_in = model(json!({"fast_mode":true}), None);
+        assert!(opted_in.fast_mode);
+        for row in [
+            json!({}), json!({"fast_mode":false}), json!({"fast_mode":"true"}),
+            json!({"fast_mode":1}), json!({"fast_mode":null}),
+        ] {
+            let refreshed = model(row, Some(&opted_in));
+            assert!(!refreshed.fast_mode);
+            assert!(serde_json::to_value(refreshed).unwrap().get("fast_mode").is_none());
+        }
+    }
 
     #[test]
     fn missing_metadata_preserves_visibility_until_explicit_restoration() {

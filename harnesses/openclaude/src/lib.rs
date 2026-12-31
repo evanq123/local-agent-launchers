@@ -9,7 +9,7 @@ use harness_core::auth::resolve_auth;
 use harness_core::cloud::CloudPolicy;
 use harness_core::config::{EndpointConfig, WorkspaceConfig};
 use harness_core::contract::{
-    build_orca_picker_payload, handle_common_subcommand, select_model, LaunchContext,
+    build_fast_mode_picker_payload, handle_common_subcommand, LaunchContext,
 };
 use harness_core::discovery::ModelInfo;
 use harness_core::fixture::{FixtureConfig, FixtureServer};
@@ -26,7 +26,7 @@ use harness_core::platform::{
     write_json_pretty, FileLock, Platform,
 };
 use harness_core::privacy::build_private_env;
-use harness_core::reasoning::{resolve_effort, to_claude_cli_effort};
+use harness_core::reasoning::to_claude_cli_effort;
 use harness_core::{Error, Result};
 use serde_json::{json, Value};
 
@@ -40,6 +40,19 @@ const EMBEDDED_REGISTER_JS: &str = include_str!("../assets/router/hooks/register
 const EMBEDDED_ACP_PKG_JSON: &str = include_str!("../assets/acp/package.json");
 
 const ACP_PATCHES: &[(&str, &str, &str)] = &[
+    (
+        "claude-agent-acp/dist/v1/acp-agent.js",
+        "const userProvidedOptions = sessionMeta?.claudeCode?.options;",
+        r#"const clientOptions = sessionMeta?.claudeCode?.options;
+        const launch = JSON.parse(process.env.OPENCLAUDE_ACP_OPTIONS || "null");
+        if (launch?.model && [clientOptions?.model, clientOptions?.extraArgs?.model]
+            .some(model => model != null && model !== launch.model))
+            throw new Error("The ACP model differs from the model validated for --fast.");
+        const userProvidedOptions = launch ? {
+            ...clientOptions, ...launch,
+            extraArgs: { ...clientOptions?.extraArgs, ...launch.extraArgs },
+        } : clientOptions;"#,
+    ),
     (
         "claude-agent-acp/dist/session-titles.js",
         r#"return typeof query.generateSessionTitle === "function";"#,
@@ -208,7 +221,7 @@ pub fn configure(
     }
 
     let mut options = Vec::with_capacity(models.len());
-    for m in models.iter().filter(|m| m.listed()) {
+    for m in harness_core::order::display_order(models).into_iter().filter(|m| m.listed()) {
         let tiers = m
             .reasoning
             .as_ref()
@@ -232,7 +245,7 @@ pub fn configure(
         };
         options.push(json!({
             "model": m.id,
-            "label": m.id,
+            "label": m.display_name(),
             "description": format!("{} tokens · {}", m.context_window, desc_reasoning),
             "behavesAs": profile,
         }));
@@ -320,6 +333,8 @@ pub fn build_env(
         &["ANTHROPIC_", "CLAUDE_"][..]
     };
     let mut env = build_private_env(HARNESS_NAME, inherited, cloud, paths, strip)?;
+    // Only this launch can supply the adapter's validated SDK overrides.
+    env.remove("OPENCLAUDE_ACP_OPTIONS");
     env.insert("CLAUDE_CONFIG_DIR".into(), home.display().to_string());
     env.insert("DISABLE_AUTO_COMPACT".into(), "0".into());
     env.insert("DISABLE_COMPACT".into(), "0".into());
@@ -353,6 +368,8 @@ pub fn build_env(
         }
         if let Some(k) = api_key {
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), k.to_string());
+            // The nested catalog refresh may reuse only this launch's scoped endpoint key.
+            env.insert("LLM_GATEWAY_API_KEY".into(), k.to_string());
         }
         if let Some(m) = model {
             env.insert("ANTHROPIC_MODEL".into(), m.to_string());
@@ -605,17 +622,82 @@ pub fn install_acp(paths: &HarnessPaths) -> Result<PathBuf> {
     Ok(adapter_bin)
 }
 
+// Claude's CLI rounds minimal to low. Preserve the wire value only for
+// endpoints that explicitly advertise minimal. Never edit saved settings.
+fn preserve_minimal(env: &mut BTreeMap<String, String>, effort: Option<&str>, advertised: bool) {
+    if advertised && effort == Some("minimal") {
+        env.entry("CLAUDE_CODE_EXTRA_BODY".into())
+            .or_insert_with(|| json!({"output_config": {"effort": "minimal"}}).to_string());
+    }
+}
+
+fn apply_exact_effort(
+    env: &mut BTreeMap<String, String>,
+    effort: Option<&str>,
+) -> Result<Option<u8>> {
+    let exact = effort.and_then(|level| level.parse::<u8>().ok());
+    if let Some(value) = exact {
+        if env.contains_key("CLAUDE_CODE_EXTRA_BODY") {
+            return Err(Error::msg(
+                "Exact effort conflicts with CLAUDE_CODE_EXTRA_BODY.",
+            ));
+        }
+        env.insert(
+            "CLAUDE_CODE_EXTRA_BODY".into(),
+            json!({
+                "thinking":{"type":if value == 0 {"disabled"} else {"adaptive"}},
+                "output_config":{"effort":value}
+            })
+            .to_string(),
+        );
+    }
+    Ok(exact)
+}
+
+#[test]
+fn messages_effort_is_numeric_without_a_competing_cli_preset() {
+    for (value, mode) in [(0, "disabled"), (37, "adaptive"), (100, "adaptive")] {
+        let mut env = BTreeMap::new();
+        let level = value.to_string();
+        assert_eq!(
+            apply_exact_effort(&mut env, Some(&level)).unwrap(),
+            Some(value)
+        );
+        let body: Value = serde_json::from_str(&env["CLAUDE_CODE_EXTRA_BODY"]).unwrap();
+        assert_eq!(body["output_config"]["effort"], value);
+        assert_eq!(body["thinking"]["type"], mode);
+        assert!(!effort_args(&level, &[]).iter().any(|arg| arg == "--effort"));
+        let before = env.clone();
+        assert!(apply_exact_effort(&mut env, Some("63")).is_err());
+        assert_eq!(env, before);
+    }
+}
+
+#[test]
+fn minimal_override_is_scoped_to_an_advertised_launch() {
+    let mut env = BTreeMap::new();
+    preserve_minimal(&mut env, Some("minimal"), false);
+    preserve_minimal(&mut env, Some("low"), true);
+    preserve_minimal(&mut env, None, true);
+    assert!(env.is_empty());
+    preserve_minimal(&mut env, Some("minimal"), true);
+    let body: Value = serde_json::from_str(&env["CLAUDE_CODE_EXTRA_BODY"]).unwrap();
+    assert_eq!(body, json!({"output_config": {"effort": "minimal"}}));
+}
+
 fn effort_args(level: &str, passthrough: &[String]) -> Vec<String> {
     let mut args = Vec::new();
     // Thinking and effort are separate controls. Preserve native settings documents.
     let settings = passthrough.iter().take_while(|s| s.as_str() != "--")
         .any(|s| s == "--settings" || s.starts_with("--settings="));
     if !settings {
-        let enabled = !matches!(level, "none" | "off");
+        let enabled = !matches!(level, "none" | "off" | "0");
         args.push("--settings".into());
         args.push(json!({"alwaysThinkingEnabled": enabled}).to_string());
     }
-    if let Some(cli_eff) = to_claude_cli_effort(level) {
+    if level.parse::<u8>().is_err()
+        && let Some(cli_eff) = to_claude_cli_effort(level)
+    {
         args.push("--effort".into());
         args.push(cli_eff.into());
     }
@@ -631,6 +713,11 @@ fn explicit_thinking_is_independent_of_effort() {
 }
 
 pub fn run(raw_args: &[String]) -> Result<i32> {
+    run_with_umbrella(raw_args, false)
+}
+
+// Nested discovery re-enters the same executable with the same credential scope.
+pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
     let args = if raw_args.first().map(|s| s.as_str()) == Some("--") {
         &raw_args[1..]
     } else {
@@ -643,7 +730,8 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         let models = cat.generation_models();
         let home = ctx.paths.harness_home(HARNESS_NAME);
         let current = native_selection(&home);
-        let payload = build_orca_picker_payload(&models, current.as_deref(), |id| id.to_string(), true);
+        let payload = build_fast_mode_picker_payload(&models, current.as_deref())
+            .with_exact_terminal_effort(ctx.allows_exact_effort());
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -659,20 +747,24 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         return Ok(code);
     }
 
-    if args.first().map(|s| s.as_str()) == Some("--acp") {
-        return launch_acp(&args[1..]);
-    }
-
+    let acp = args.first().is_some_and(|s| s == "--acp");
+    let args = if acp { &args[1..] } else { args };
     let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
     let home = ctx.paths.harness_home(HARNESS_NAME);
-    ensure_private_dir(&home)?;
-    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME)?;
+    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME);
+    // Ordinary launches should still report a missing installation offline.
+    // For --fast, report a rejected model even without a client installed.
+    if !ctx.flags.fast && let Err(err) = executable {
+        return Err(err);
+    }
 
     let is_admin = matches!(
         ctx.flags.passthrough.first().map(|s| s.as_str()),
         Some("plugin" | "plugins")
     );
-    if is_admin || is_meta_flag(&ctx.flags.passthrough) {
+    if !acp && !ctx.flags.fast && (is_admin || is_meta_flag(&ctx.flags.passthrough)) {
+        ensure_private_dir(&home)?;
+        let executable = executable?;
         let env = build_env(
             &current_env(),
             &home,
@@ -686,27 +778,26 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.launch_inventory(true)?;
+    let mut models = ctx.launch_inventory(!acp)?;
     let saved = native_selection(&home);
-    let selected = select_model(
+    let (selected, effort) = ctx.select_launch_model(
         &mut models,
         saved.as_deref(),
-        ctx.flags.model.as_deref(),
-        ctx.flags.pick_model,
-        ctx.flags.allow_unknown_model,
-        &ctx.config.defaults,
-        &ctx.config.model_overrides,
+        !acp && ctx.flags.pick_model,
+        !acp && ctx.allows_exact_effort(),
     )?;
-
-    let chosen = models.iter().find(|m| m.id == selected);
-    let resolved_effort = resolve_effort(
-        ctx.flags.effort.as_deref(),
-        chosen.and_then(|m| m.reasoning.as_ref()),
-        &selected,
-    )?;
-
-    configure(&home, &models, Some(&selected), &ctx.endpoint)?;
-    let plugin_dir = ensure_router_plugin(&ctx.paths)?;
+    let executable = executable?;
+    let acp_runtime = if acp {
+        Some((Node::resolve(">=22")?, install_acp(&ctx.paths)?))
+    } else {
+        None
+    };
+    let startup_model = if acp {
+        saved.as_deref().unwrap_or(&selected)
+    } else {
+        &selected
+    };
+    configure(&home, &models, Some(startup_model), &ctx.endpoint)?;
     let mut env = build_env(
         &current_env(),
         &home,
@@ -717,8 +808,32 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         &ctx.paths,
     )?;
 
+    let supports_minimal = models.iter().find(|m| m.id == selected)
+        .and_then(|m| m.reasoning.as_ref())
+        .is_some_and(|profile| profile.options.contains_key("minimal"));
+    preserve_minimal(&mut env, effort.as_deref(), supports_minimal);
+    let exact = apply_exact_effort(&mut env, effort.as_deref())?;
+
+    if let Some((runtime, adapter)) = acp_runtime {
+        env.insert("CLAUDE_CODE_EXECUTABLE".into(), executable.display().to_string());
+        env.insert("CLAUDE_AGENT_ACP_PROTOCOL".into(), "v1".into());
+        env.insert("LLM_CHAT_EFFORTS".into(), acp_efforts(&models)?);
+        if let Some(options) = acp_options(&selected, effort.as_deref(), ctx.flags.fast) {
+            env.insert("OPENCLAUDE_ACP_OPTIONS".into(), options.to_string());
+        }
+        runtime.apply(&mut env);
+        return exec_replace(&adapter, &[], &env);
+    }
+
+    env.insert("OPENCLAUDE_HARNESS_UMBRELLA".into(), umbrella.to_string());
+    let plugin_dir = ensure_router_plugin(&ctx.paths)?;
     let mut final_args = vec!["--plugin-dir".to_string(), plugin_dir.display().to_string()];
-    if let Some(ref eff) = resolved_effort {
+    if ctx.flags.fast {
+        final_args.extend(["--model".into(), selected, "--fast-mode".into(), "on".into()]);
+    } else if exact.is_some() {
+        final_args.extend(["--model".into(), selected]);
+    }
+    if let Some(ref eff) = effort {
         env.insert("LLM_ROUTER_EFFORT".into(), eff.clone());
         final_args.extend(effort_args(eff, &ctx.flags.passthrough));
     }
@@ -727,40 +842,43 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     exec_replace(&executable, &final_args, &env)
 }
 
-fn launch_acp(args: &[String]) -> Result<i32> {
-    let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
-    let home = ctx.paths.harness_home(HARNESS_NAME);
-    ensure_private_dir(&home)?;
-    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME)?;
-    let runtime = Node::resolve(">=22")?;
-    let adapter = install_acp(&ctx.paths)?;
-    let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
+fn acp_options(selected: &str, effort: Option<&str>, fast: bool) -> Option<Value> {
+    let mut options = json!({});
+    if fast {
+        options["model"] = json!(selected);
+        options["extraArgs"] = json!({"fast-mode": "on"});
+    }
+    if let Some(level) = effort {
+        if let Some(tier) = to_claude_cli_effort(level) {
+            options["effort"] = json!(tier);
+            options["thinking"] = json!({"type": "adaptive"});
+        } else {
+            options["thinking"] = json!({"type": "disabled"});
+        }
+    }
+    (fast || effort.is_some()).then_some(options)
+}
 
-    let mut models = ctx.launch_inventory(false)?;
-    let saved = native_selection(&home);
-    let selected = select_model(
-        &mut models,
-        saved.as_deref(),
-        ctx.flags.model.as_deref(),
-        false,
-        ctx.flags.allow_unknown_model,
-        &ctx.config.defaults,
-        &ctx.config.model_overrides,
-    )?;
-    configure(&home, &models, saved.as_deref().or(Some(&selected)), &ctx.endpoint)?;
+#[test]
+fn acp_speed_and_effort_are_independent() {
+    assert_eq!(acp_options("chat", None, false), None);
+    assert_eq!(
+        acp_options("chat", None, true).unwrap(),
+        json!({"model": "chat", "extraArgs": {"fast-mode": "on"}})
+    );
+    assert_eq!(
+        acp_options("chat", Some("none"), true).unwrap(),
+        json!({"model": "chat", "extraArgs": {"fast-mode": "on"}, "thinking": {"type": "disabled"}})
+    );
+    assert_eq!(
+        acp_options("chat", Some("high"), false).unwrap(),
+        json!({"effort": "high", "thinking": {"type": "adaptive"}})
+    );
+}
 
-    let mut env = build_env(
-        &current_env(),
-        &home,
-        Some(&ctx.endpoint),
-        Some(&selected),
-        Some(auth.client_key()),
-        &ctx.cloud,
-        &ctx.paths,
-    )?;
-
+fn acp_efforts(models: &[ModelInfo]) -> Result<String> {
     let mut efforts_map = serde_json::Map::new();
-    for m in &models {
+    for m in models {
         let levels: Vec<String> = m
             .reasoning
             .as_ref()
@@ -776,13 +894,5 @@ fn launch_acp(args: &[String]) -> Result<i32> {
             }),
         );
     }
-    env.insert("CLAUDE_CODE_EXECUTABLE".into(), executable.display().to_string());
-    env.insert("CLAUDE_AGENT_ACP_PROTOCOL".into(), "v1".into());
-    env.insert(
-        "LLM_CHAT_EFFORTS".into(),
-        serde_json::to_string(&Value::Object(efforts_map))?,
-    );
-
-    runtime.apply(&mut env);
-    exec_replace(&adapter, &[], &env)
+    Ok(serde_json::to_string(&efforts_map)?)
 }

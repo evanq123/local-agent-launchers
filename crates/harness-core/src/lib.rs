@@ -10,6 +10,8 @@ pub mod flags;
 pub mod http_client;
 pub mod installer;
 pub mod node;
+pub mod openmuse;
+pub mod order;
 pub mod paths;
 pub mod platform;
 pub mod privacy;

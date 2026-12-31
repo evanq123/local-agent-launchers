@@ -36,7 +36,7 @@ find "$OLD/data" \( -name pyvenv.cfg -o -name receipt.json -o -name state.json -
 find "$OLD"/config "$OLD"/data -type f \( -name '*.toml' -o -name '*.json' -o -name '*.yaml' -o -name '*.yml' -o -name '*.pth' -o -path '*/bin/*' \) -exec grep -IlF -- "$OLD" {} +
 ```
 
-Also check for absolute references to the **release directory** itself in wrapper scripts, plugin paths, interpreter shebangs and launcher environment settings. Review endpoint `catalog_file`, `auth.path`, cloud `key_file`, `LLM_GATEWAY_KEY_FILE`, `LLM_HARNESSES_ROOT`, `LLM_CATALOG_FILE`, `ORCA_MODEL_CATALOG_FILE` and `OPENCLAUDE_PLUGINS`. Keep independent credential files in stable private storage, with directories mode 0700 and files 0600. Preserve existing keychain references. A relative config path normally resolves from `config/`, with a legacy-root lookup when enabled.
+Also check for absolute references to the **release directory** itself in wrapper scripts, plugin paths, interpreter shebangs and launcher environment settings. Review endpoint `catalog_file`, `auth.path`, cloud `key_file`, `LLM_GATEWAY_KEY_FILE`, `LLM_CATALOG_FILE`, `ORCA_MODEL_CATALOG_FILE`, `OPENCLAUDE_PLUGINS` and `OPENMUSE_BIN`. Keep independent credential files in stable private storage, with directories mode 0700 and files 0600. Preserve existing keychain references. Relative credential and catalog paths resolve from `config/`. The launcher no longer searches a development checkout.
 
 ### 2. Copy once, leave the source intact
 
@@ -115,7 +115,7 @@ Confirm that listed homes and active binaries resolve outside the old release. C
 
 ## Smoke checks
 
-From a source checkout on macOS or Linux use Python 3.10+ with a public CA store, OpenSSL 3, Rust and Node 22+. The script uses a temporary HOME and loopback HTTPS. It never points wrappers at the user's profile. Only the disposable source is moved. The default exercise uses small Node and Python stand-ins under real wrappers.
+From a source checkout on macOS or Linux use Python 3.10+ with a public CA store, OpenSSL 3, Rust and Node 22+. The script uses a temporary HOME and loopback HTTPS. It never points wrappers at the user's profile. Only the disposable source is moved. The default exercise uses small Node and Python stand-ins under real wrappers. It also checks the OpenMuse home and refreshes its model catalog without installing Muse.
 
 ```sh
 cargo build --workspace

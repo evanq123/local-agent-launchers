@@ -112,6 +112,9 @@ fn cloud_policy_local_by_default_and_opt_in_allowlist_or_all() {
     inherited.insert("GEMINI_API_KEY".into(), "ai-inherited-gemini".into());
     inherited.insert("HF_TOKEN".into(), "hf_secret".into());
 
+    inherited.insert("MUSE_API_KEY".into(), "fixture".into());
+    inherited.insert("OPENMUSE_BIN".into(), "fixture".into());
+
     // 1. Default (local-only): strips all cloud keys AND telemetry.
     let local_policy = CloudPolicy::default();
     assert!(local_policy.is_local_only());
@@ -121,6 +124,8 @@ fn cloud_policy_local_by_default_and_opt_in_allowlist_or_all() {
     assert!(!env_local.contains_key("ANTHROPIC_API_KEY"));
     assert!(!env_local.contains_key("GEMINI_API_KEY"));
     assert!(!env_local.contains_key("HF_TOKEN"));
+    assert!(!env_local.contains_key("MUSE_API_KEY"));
+    assert!(!env_local.contains_key("OPENMUSE_BIN"));
     assert_eq!(env_local.get("DO_NOT_TRACK").map(String::as_str), Some("1"));
 
     // 2. Allowlist (anthropic + openai from key file): keeps only those, still strips gemini/hf/otel.
@@ -168,7 +173,7 @@ fn cloud_policy_local_by_default_and_opt_in_allowlist_or_all() {
 }
 
 #[test]
-fn harness_homes_use_native_defaults_and_dedicated_openclaude_opencodex_dirs() {
+fn harness_homes_use_native_defaults_and_dedicated_wrapper_dirs() {
     let fake_home = std::path::Path::new("/example/user");
     if std::env::var_os("OPENCLAUDE_HOME").is_none()
         && std::env::var_os("OPENCLAUDE_CONFIG_DIR").is_none()
@@ -182,6 +187,12 @@ fn harness_homes_use_native_defaults_and_dedicated_openclaude_opencodex_dirs() {
         assert_eq!(
             HarnessPaths::default_harness_home_for(fake_home, "opencodex"),
             fake_home.join(".opencodex")
+        );
+    }
+    if std::env::var_os("OPENMUSE_HOME").is_none() {
+        assert_eq!(
+            HarnessPaths::default_harness_home_for(fake_home, "openmuse"),
+            fake_home.join(".openmuse")
         );
     }
     assert_eq!(
@@ -231,6 +242,7 @@ fn harness_homes_use_native_defaults_and_dedicated_openclaude_opencodex_dirs() {
     for name in [
         "openclaude",
         "opencodex",
+        "openmuse",
         "opencode",
         "qwencode",
         "pi",
@@ -301,6 +313,7 @@ fn reasoning_effort_passthrough_and_profile_validation() {
     opts.insert("low".into(), ReasoningOption::default());
     opts.insert("high".into(), ReasoningOption::default());
     let profile = ReasoningProfile {
+        range: None,
         default: Some("high".into()),
         options: opts,
     };
@@ -309,6 +322,88 @@ fn reasoning_effort_passthrough_and_profile_validation() {
         Some("high")
     );
     assert!(resolve_effort(Some("xhigh"), Some(&profile), "m").is_err());
+    let mut misleading = profile;
+    misleading.options.insert("fast".into(), ReasoningOption::default());
+    misleading.default = Some("fast".into());
+    for level in ["fast", " FAST ", "default"] {
+        let err = resolve_effort(Some(level), Some(&misleading), "m").unwrap_err();
+        assert!(err.to_string().contains("--fast"));
+    }
+}
+
+#[test]
+fn exact_effort_requires_a_valid_range_and_an_opted_in_client() {
+    use harness_core::reasoning::{ReasoningProfile, resolve_launch_effort};
+    let mut wire = serde_json::json!({
+        "default": "high",
+        "options": {"none": {}, "high": {}},
+        "range": {
+            "min": 1, "max": 99, "step": 2, "default": 75, "disabled": 0,
+            "presets": {"none": 0, "high": 75}
+        }
+    });
+    let profile: ReasoningProfile = serde_json::from_value(wire.clone()).unwrap();
+    let resolve = |effort| resolve_launch_effort(effort, Some(&profile), "example", true);
+    for value in ["0", "1", "37", "63", "99", "high"] {
+        assert_eq!(resolve(Some(value)).unwrap().as_deref(), Some(value));
+    }
+    for value in ["-1", "1.5", "00", "38", "100", "101", "true"] {
+        assert!(resolve(Some(value)).is_err());
+    }
+    assert_eq!(resolve(None).unwrap().as_deref(), Some("75"));
+    assert_eq!(resolve(Some("default")).unwrap().as_deref(), Some("75"));
+    assert!(resolve_launch_effort(Some("37"), Some(&profile), "example", false).is_err());
+    assert!(resolve_launch_effort(Some("37"), None, "example", true).is_err());
+    for invalid in [
+        serde_json::json!(true),
+        serde_json::json!(0),
+        serde_json::json!(1.5),
+    ] {
+        wire["range"]["step"] = invalid;
+        let bad: ReasoningProfile = serde_json::from_value(wire.clone()).unwrap();
+        assert!(bad.exact_range().is_none());
+        assert!(resolve_launch_effort(Some("37"), Some(&bad), "example", true).is_err());
+        assert_eq!(
+            resolve_launch_effort(Some("high"), Some(&bad), "example", true)
+                .unwrap()
+                .as_deref(),
+            Some("high")
+        );
+    }
+}
+
+#[test]
+fn exact_effort_can_come_from_an_explicit_catalog_but_not_an_old_cache() {
+    let mut cfg = FixtureConfig::openai("fixture", None);
+    cfg.models_payload = Some(json!({"data":[{"id":"fixture"}]}));
+    let server = FixtureServer::start(cfg).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(tmp.path());
+    let file = tmp.path().join("catalog-for-fixture.json");
+    let ep = EndpointConfig {
+        base_url: server.base_url(),
+        auth: AuthConfig::None,
+        catalog_file: Some(file.display().to_string()),
+        ..Default::default()
+    };
+    let auth = resolve_auth(&ep, &paths).unwrap();
+    let row = json!({"id":"fixture","reasoning":{
+        "default":"low", "options":{"off":{},"low":{}},
+        "range":{"min":1,"max":100,"step":1,"disabled":0,"default":32,"presets":{"off":0,"low":32}}
+    }});
+    let exact = || {
+        let catalog =
+            discover_catalog(&ep, &auth, &ModelDefaults::default(), &[], &paths, true).unwrap();
+        let payload = build_orca_picker_payload(&catalog.models, None, str::to_owned, true)
+            .with_exact_terminal_effort(true);
+        payload.models[0].numeric_terminal_effort
+    };
+    fs::write(&file, json!({"models":[row]}).to_string()).unwrap();
+    assert!(exact());
+    fs::remove_file(&file).unwrap();
+    assert!(!exact());
+    fs::write(&file, json!({"models":[row,row]}).to_string()).unwrap();
+    assert!(!exact());
 }
 
 #[test]
@@ -337,12 +432,21 @@ fn sample_config_parses_cleanly_and_orca_picker_accepts_arbitrary_ids() {
     assert_eq!(cfg.cloud.mode, CloudMode::None);
     assert!(cfg.endpoints.contains_key("ollama"));
 
-    let models = vec![
+    let mut models = vec![
         ModelInfo::synthetic("qwen3:32b", &ModelDefaults::default(), &[]),
         ModelInfo::synthetic("Qwen/Qwen3-Coder", &ModelDefaults::default(), &[]),
     ];
+    models[0].name = "Example 32B · East · vLLM · BF16".into();
+    models[0].engine = Some("vllm".into());
+    models[0].quant = Some("bf16".into());
+    models[1].name.clear();
     let payload = build_orca_picker_payload(&models, Some("qwen3:32b"), |id| format!("llm/{id}"), true);
     assert_eq!(payload.selected, "llm/qwen3:32b");
+    assert_eq!(payload.models[0].id, payload.selected);
+    assert_eq!(payload.models[0].name, models[0].name);
+    assert_eq!(payload.models[0].engine.as_deref(), Some("vllm"));
+    assert_eq!(payload.models[0].quant.as_deref(), Some("bf16"));
+    assert_eq!(payload.models[1].name, "Qwen/Qwen3-Coder");
     assert_eq!(payload.models.len(), 2);
 }
 
@@ -372,7 +476,8 @@ fn endpoint_exclusions_apply_to_cached_and_live_catalogs() {
         assert_eq!(catalog.models[0].id, "chat");
     }
     drop(server);
-    assert_eq!(discover(&ep, true).models.len(), 1);
+    assert!(discover_catalog(&ep, &auth, &ModelDefaults::default(), &[], &paths, true).is_err());
+    assert_eq!(discover(&ep, false).models.len(), 1);
     ep.compat.exclude_models.clear();
     assert_eq!(discover(&ep, false).models.len(), 3);
 
@@ -383,11 +488,11 @@ fn endpoint_exclusions_apply_to_cached_and_live_catalogs() {
     }).to_string()).unwrap();
     ep.catalog_file = Some(file.display().to_string());
     ep.compat.exclude_models = vec!["embed-v?".into()];
-    for refresh in [false, true] {
-        let catalog = discover(&ep, refresh);
-        assert_eq!(catalog.models.len(), 1);
-        assert_eq!(catalog.models[0].id, "published");
-    }
+    let catalog = discover(&ep, false);
+    assert_eq!(catalog.models.len(), 1);
+    assert_eq!(catalog.models[0].id, "published");
+    assert_eq!(catalog.source, Some("file"));
+    assert!(discover_catalog(&ep, &auth, &ModelDefaults::default(), &[], &paths, true).is_err());
 }
 
 #[test]
@@ -410,6 +515,7 @@ fn metadata_prefers_versioned_route_and_falls_back_for_missing_or_invalid_data()
         let tmp = tempfile::tempdir().unwrap();
         let paths = HarnessPaths::from_root(tmp.path());
         let ep = EndpointConfig {
+            metadata: harness_core::config::MetadataMode::Litellm,
             base_url: server.base_url(),
             auth: AuthConfig::None,
             ..Default::default()
@@ -465,6 +571,7 @@ fn endpoint_headers_reach_metadata_and_partition_discovery_cache() {
     let mut ep = EndpointConfig {
         base_url: server.base_url(),
         headers: BTreeMap::from([("X-Workload".into(), "interactive".into())]),
+        metadata: harness_core::config::MetadataMode::All,
         auth: AuthConfig::None,
         ..Default::default()
     };
@@ -519,6 +626,45 @@ fn endpoint_headers_stay_with_the_selected_url() {
     let other = resolve("https://other.example/v1");
     assert!(other.headers.is_empty());
     assert!(other.anthropic_base_url.is_none());
+    assert_eq!(other.auth, AuthConfig::None);
+}
+
+#[test]
+fn endpoint_key_sources_require_independent_permission_to_reach_a_native_client() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = HarnessPaths::from_root(root.path());
+    let cfg: WorkspaceConfig = toml::from_str(
+        r#"
+        [endpoints.local]
+        auth = { mode = "env", var = "OPENAI_API_KEY" }
+        [endpoints.second]
+        auth = { mode = "env", var = "SECOND_KEY" }
+        [cloud.credentials.other]
+        env_var = "CUSTOM_SOURCE"
+        "#,
+    ).unwrap();
+    let inherited = BTreeMap::from([
+        ("OPENAI_API_KEY".into(), "fixture-native".into()),
+        ("SECOND_KEY".into(), "fixture-inactive".into()),
+        ("CUSTOM_SOURCE".into(), "fixture-custom".into()),
+        ("Gemini_Api_Key".into(), "fixture-mixed".into()),
+        ("OtEl_Exporter_Endpoint".into(), "fixture-telemetry".into()),
+    ]);
+    let env = |allowed: &str| {
+        let policy = cfg.launch_policy("pi", &[allowed.into()], &cfg.endpoints["local"]);
+        build_private_env("pi", &inherited, &policy, &paths, &[]).unwrap()
+    };
+    for allowed in ["none", "openai", "other", "all"] {
+        let child = env(allowed);
+        assert!(!child.contains_key("SECOND_KEY"));
+        assert!(!child.contains_key("OtEl_Exporter_Endpoint"));
+        assert_eq!(child.contains_key("OPENAI_API_KEY"), matches!(allowed, "openai" | "all"));
+        assert_eq!(child.contains_key("CUSTOM_SOURCE"), matches!(allowed, "other" | "all"));
+        assert_eq!(
+            child.keys().any(|key| key.eq_ignore_ascii_case("GEMINI_API_KEY")),
+            allowed == "all"
+        );
+    }
 }
 
 #[test]
@@ -574,6 +720,7 @@ fn hidden_routes_survive_refresh_for_exact_launch_only() {
     let mut ctx = LaunchContext {
         paths: HarnessPaths::from_root(tmp.path()),
         endpoint: EndpointConfig {
+            metadata: harness_core::config::MetadataMode::Litellm,
             base_url: server.base_url(),
             auth: AuthConfig::None,
             ..Default::default()
@@ -610,7 +757,8 @@ fn hidden_routes_survive_refresh_for_exact_launch_only() {
         assert!(select_model(&mut hidden, Some("alias"), None, true, false, &ctx.config.defaults, &[]).is_err());
     }
     drop(server);
-    assert_eq!(ctx.discover(true).unwrap().models.len(), 2);
+    assert!(ctx.discover(true).is_err());
+    assert_eq!(ctx.discover(false).unwrap().models.len(), 2);
     assert_eq!(ctx.launch_inventory(false).unwrap().len(), 5);
     ctx.endpoint.headers.insert("X-Scope".into(), "other".into());
     assert!(!ctx.launch_inventory(false).unwrap().iter().any(|m| m.id == "alias"));

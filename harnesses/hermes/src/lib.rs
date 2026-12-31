@@ -97,6 +97,57 @@ fn to_hermes_provider(canonical: &str) -> String {
     canonical.to_string()
 }
 
+fn profile_conflict() -> Error {
+    Error::msg("Hermes has a conflicting provider, credential or fallback. Check --allow-cloud or use a separate LLM_HARNESS_HOME. Settings unchanged.")
+}
+
+fn check_profile(data: &Value, cloud: &CloudPolicy) -> Result<()> {
+    let check = |provider: &str| {
+        if matches!(provider, "llm" | HERMES_LOCAL_PROVIDER) || cloud.allows(provider) {
+            Ok(())
+        } else {
+            Err(profile_conflict())
+        }
+    };
+    if let Some(providers) = data.get("providers") {
+        for (name, row) in providers.as_object().ok_or_else(profile_conflict)? {
+            if name == "llm" && row["key_env"] != "LLM_GATEWAY_API_KEY" {
+                return Err(profile_conflict());
+            }
+            check(name)?;
+        }
+    }
+    if let Some(model) = data.get("model") {
+        let map = model.as_object().ok_or_else(profile_conflict)?;
+        if let Some(name) = map.get("provider") {
+            check(name.as_str().ok_or_else(profile_conflict)?)?;
+        }
+        // Never transfer an existing provider's key or custom URL to a different model route.
+        if map.get("api_key").is_some_and(|key| key != "${LLM_GATEWAY_API_KEY}")
+            || (map.contains_key("base_url") && model["provider"] != HERMES_LOCAL_PROVIDER)
+        {
+            return Err(profile_conflict());
+        }
+    }
+    for (field, selector) in [("custom_providers", "name"), ("fallback_providers", "provider")] {
+        if let Some(rows) = data.get(field) {
+            for row in rows.as_array().ok_or_else(profile_conflict)? {
+                let name = row.as_str().or_else(|| row[selector].as_str()).ok_or_else(profile_conflict)?;
+                check(name)?;
+            }
+        }
+    }
+    if let Some(fallback) = data.get("fallback_model").filter(|v| !v.is_null()) {
+        let rows = fallback.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(fallback));
+        for row in rows {
+            if !row.as_object().is_some_and(|o| o.is_empty()) {
+                check(row["provider"].as_str().ok_or_else(profile_conflict)?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn configure(
     home: &Path,
     models: &[ModelInfo],
@@ -108,13 +159,19 @@ pub fn configure(
 ) -> Result<()> {
     ensure_private_dir(home)?;
     let cfg_path = home.join("config.yaml");
-    let mut data: Value = if cfg_path.is_file() {
-        serde_yaml_ng::from_str(&fs::read_to_string(&cfg_path)?).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
+    if cfg_path.is_symlink() {
+        return Err(profile_conflict());
+    }
+    let mut data: Value = match fs::read_to_string(&cfg_path) {
+        Ok(text) => serde_yaml_ng::from_str(&text)
+            .map_err(|_| Error::msg("Cannot parse Hermes config.yaml. Settings unchanged."))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.into()),
     };
+    check_profile(&data, cloud)?;
 
-    let (existing_prov, existing_model) = native_provider_and_model(home);
+    let existing_prov = data["model"]["provider"].as_str().map(str::to_owned);
+    let existing_model = data["model"]["default"].as_str().map(str::to_owned);
     let (parsed_prov, parsed_model) = match selected {
         Some(s) => {
             let (p, m) = parse_model_spec(s);
@@ -133,6 +190,8 @@ pub fn configure(
             }
         })
         .or(parsed_prov)
+        // An explicit bare model was selected from the configured endpoint.
+        .or_else(|| selected.map(|_| HERMES_LOCAL_PROVIDER.to_string()))
         .or_else(|| {
             existing_prov.clone().filter(|p| {
                 p == HERMES_LOCAL_PROVIDER || (!cloud.is_local_only() && cloud.allows(p))
@@ -183,32 +242,24 @@ pub fn configure(
         .as_object_mut()
         .ok_or_else(|| Error::msg("Invalid hermes config.yaml"))?;
 
+    let model = obj.entry("model").or_insert_with(|| json!({}))
+        .as_object_mut().ok_or_else(profile_conflict)?;
+    model.insert("default".into(), json!(target_model));
+    model.insert("provider".into(), json!(to_hermes_provider(&target_prov)));
     if target_prov == HERMES_LOCAL_PROVIDER {
         if let Some(lvl) = effort
             && !lvl.is_empty() && lvl != "default" {
                 llm_provider_cfg["extra_body"] = json!({"reasoning_effort": lvl});
             }
-        obj.insert(
-            "model".into(),
-            json!({
-                "default": target_model,
-                "provider": HERMES_LOCAL_PROVIDER,
-                "base_url": base_url,
-                "api_key": "${LLM_GATEWAY_API_KEY}",
-            }),
-        );
+        model.insert("base_url".into(), json!(base_url));
+        model.insert("api_key".into(), json!("${LLM_GATEWAY_API_KEY}"));
         obj.entry("agent")
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .map(|a| a.insert("reasoning_effort".into(), json!("")));
     } else {
-        obj.insert(
-            "model".into(),
-            json!({
-                "default": target_model,
-                "provider": to_hermes_provider(&target_prov),
-            }),
-        );
+        model.remove("base_url");
+        model.remove("api_key");
         if let Some(lvl) = effort {
             obj.entry("agent")
                 .or_insert_with(|| json!({}))
@@ -217,14 +268,14 @@ pub fn configure(
         }
     }
 
-    obj.insert("providers".into(), json!({"llm": llm_provider_cfg}));
-    obj.insert("custom_providers".into(), json!([]));
-    obj.insert("fallback_providers".into(), json!([]));
-    obj.insert("credential_pool_strategies".into(), json!({}));
-    obj.insert(
-        "model_catalog".into(),
-        json!({"enabled": false, "url": "", "ttl_hours": 1, "providers": {}}),
-    );
+    if target_prov == HERMES_LOCAL_PROVIDER {
+        obj.entry("providers").or_insert_with(|| json!({}))
+            .as_object_mut().ok_or_else(profile_conflict)?
+            .insert("llm".into(), llm_provider_cfg);
+    }
+    obj.entry("model_catalog").or_insert_with(|| json!({}))
+        .as_object_mut().ok_or_else(profile_conflict)?
+        .insert("enabled".into(), json!(false));
     obj.insert(
         "telemetry".into(),
         json!({"shared_metrics": {"enabled": false, "send": false}}),
@@ -469,8 +520,6 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     let install_root = ctx.paths.install_root(HARNESS_NAME);
     let executable = current_binary(&install_root, HARNESS_NAME)?;
     let state_dir = current_dir(&install_root).map(|d| d.join("state"));
-    let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-
     let sub = ctx
         .flags
         .passthrough
@@ -507,7 +556,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             &current_env(),
             &home,
             state_dir.as_deref(),
-            Some(auth.client_key()),
+            None,
             &ctx.cloud,
             &ctx.paths,
         )?;
@@ -516,30 +565,30 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
 
     let requested_provider = ctx.flags.provider.as_deref();
     let parsed_spec = ctx.flags.model.as_deref().map(parse_model_spec);
-    let is_cloud_launch = requested_provider
-        .map(|p| !matches!(p.to_ascii_lowercase().as_str(), "custom" | "custom:llm" | "llm"))
-        .unwrap_or(false)
-        || parsed_spec
-            .as_ref()
-            .and_then(|(p, _)| p.as_deref())
-            .map(|p| p != HERMES_LOCAL_PROVIDER)
-            .unwrap_or(false);
+    let saved = native_provider_and_model(&home).0;
+    let model_provider = parsed_spec.as_ref().and_then(|(p, _)| p.as_deref());
+    let route = requested_provider.or(model_provider).or_else(|| {
+        if parsed_spec.is_none() && !ctx.flags.pick_model { saved.as_deref() } else { None }
+    });
+    let is_cloud_launch = route.is_some_and(|p| !matches!(
+        p.trim().to_ascii_lowercase().as_str(), "custom" | "custom:llm" | "llm"
+    ));
+    if let (Some(provider), Some(model_provider)) = (requested_provider, model_provider)
+        && to_hermes_provider(&canonical_provider(provider)) != to_hermes_provider(model_provider)
+    {
+        return Err(Error::msg("The Hermes provider and qualified model disagree."));
+    }
+    if is_cloud_launch && !route.is_some_and(|p| ctx.cloud.allows(p)) {
+        return Err(profile_conflict());
+    }
 
-    let mut models = match ctx.launch_inventory(true) {
-        Ok(mut models) => {
-            if is_cloud_launch {
-                harness_core::contract::retain_launch_models(&mut models, None)?;
-            }
-            models
-        }
-        Err(_) if is_cloud_launch => Vec::new(),
-        Err(err) => return Err(err),
-    };
+    // A native cloud launch neither needs a local model listing nor a local credential.
+    let explicit_bare = parsed_spec.as_ref().map(|(_, m)| m.as_str());
+    let mut models = if is_cloud_launch { Vec::new() } else { ctx.launch_inventory_for(true, explicit_bare)? };
 
     let selected = if is_cloud_launch {
         ctx.flags.model.clone()
     } else {
-        let explicit_bare = parsed_spec.as_ref().map(|(_, m)| m.as_str());
         let saved = native_selection(&home);
         let sel = select_model(
             &mut models,
@@ -600,11 +649,12 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         }
     }
 
+    let auth = (!is_cloud_launch).then(|| resolve_auth(&ctx.endpoint, &ctx.paths)).transpose()?;
     let env = build_env(
         &current_env(),
         &home,
         state_dir.as_deref(),
-        Some(auth.client_key()),
+        auth.as_ref().map(|a| a.client_key()),
         &ctx.cloud,
         &ctx.paths,
     )?;

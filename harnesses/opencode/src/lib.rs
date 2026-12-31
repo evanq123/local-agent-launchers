@@ -54,10 +54,16 @@ pub fn configure(
 ) -> Result<PathBuf> {
     ensure_private_dir(home)?;
     let cfg_path = home.join("opencode.json");
-    let mut data: Value = if cfg_path.is_file() {
-        serde_json::from_str(&fs::read_to_string(&cfg_path)?).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({"$schema": "https://opencode.ai/config.json"})
+    if cfg_path.is_symlink() {
+        return Err(Error::msg("Cannot replace a linked opencode.json. Use a separate LLM_HARNESS_HOME."));
+    }
+    let mut data: Value = match fs::read_to_string(&cfg_path) {
+        Ok(contents) => serde_json::from_str(&contents)
+            .map_err(|_| Error::msg("Cannot parse opencode.json. Existing settings left unchanged."))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            json!({"$schema": "https://opencode.ai/config.json"})
+        }
+        Err(e) => return Err(e.into()),
     };
     let obj = data
         .as_object_mut()
@@ -79,22 +85,18 @@ pub fn configure(
         "options": Value::Object(plugin_opts),
     });
 
-    let mut plugins: Vec<Value> = obj
-        .get("plugins")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| {
-            let pkg = p
-                .as_str()
-                .or_else(|| p.get("package").and_then(|v| v.as_str()))
-                .unwrap_or("");
-            !pkg.ends_with("/router-v2") && pkg != plugin_uri
-        })
-        .collect();
+    let plugins = obj.entry("plugins")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| Error::msg("Expected a plugins list in opencode.json"))?;
+    plugins.retain(|p| {
+        let pkg = p
+            .as_str()
+            .or_else(|| p.get("package").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        pkg != plugin_uri && !pkg.ends_with("/assets/opencode/router-v2")
+    });
     plugins.push(entry);
-    obj.insert("plugins".into(), Value::Array(plugins));
 
     write_json_pretty(&cfg_path, &data, 0o600)?;
     Ok(cfg_path)
@@ -129,6 +131,7 @@ pub fn build_env(
         env.insert("OPENCODE_AUTH_CONTENT".into(), "{}".into());
     }
     env.remove("LLM_PICKED_MODEL");
+    env.remove("OPENCODE_HARNESS_MANUAL_MODEL");
     env.insert("LLM_GATEWAY_API_KEY".into(), api_key.to_string());
     env.insert("OPENCODE_HARNESS_ENDPOINT_NAME".into(), endpoint.name.clone());
     // The plugin launches a separate catalog command. Keep it on the selected endpoint.
@@ -387,6 +390,11 @@ fn format_model_arg(
 }
 
 pub fn run(raw_args: &[String]) -> Result<i32> {
+    run_with_umbrella(raw_args, false)
+}
+
+// Nested discovery re-enters the same executable with the same credential scope.
+pub fn run_with_umbrella(raw_args: &[String], umbrella: bool) -> Result<i32> {
     let args = if raw_args.first().map(|s| s.as_str()) == Some("--") {
         &raw_args[1..]
     } else {
@@ -396,7 +404,8 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     if args == ["--orca-models-json"] {
         let ctx = LaunchContext::load(HARNESS_NAME, &[], false, false)?;
         let models = ctx.discover(false)?.generation_models();
-        let payload = build_orca_picker_payload(&models, None, |id| format!("llm/{id}"), false);
+        let payload = build_orca_picker_payload(&models, None, |id| format!("llm/{id}"), false)
+            .with_terminal_launch();
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -406,6 +415,11 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
+    if ctx.flags.effort.is_some() && ctx.flags.model.is_none() && !ctx.flags.pick_model {
+        return Err(Error::msg(
+            "OpenCode 2 --effort requires --model or --pick-model.",
+        ));
+    }
     let home = ctx.paths.harness_home(HARNESS_NAME);
     let plugin_dir = ensure_router_plugin(&ctx.paths)?;
     let cfg_file = configure(&home, &plugin_dir, None)?;
@@ -436,11 +450,13 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         .filter(|id| !id.is_empty());
 
     if ctx.flags.pick_model || ctx.flags.model.is_some() {
-        let mut models = ctx.launch_inventory(true)?;
-        if !ctx.flags.pick_model && let Some(raw) = ctx.flags.model.as_deref() {
-            let id = raw.strip_prefix("llm/").unwrap_or(raw).split('#').next().unwrap();
+        let explicit = ctx.flags.model.as_deref()
+            .filter(|_| !ctx.flags.pick_model)
+            .map(|raw| raw.strip_prefix("llm/").unwrap_or(raw).split('#').next().unwrap());
+        let mut models = ctx.launch_inventory_for(true, explicit)?;
+        if let Some(id) = explicit {
             harness_core::contract::retain_launch_models(&mut models, Some(id))?;
-            if models.iter().any(|m| m.id == id && !m.listed()) {
+            if ctx.flags.allow_unknown_model || models.iter().any(|m| m.id == id && !m.listed()) {
                 picked_env = Some(id.to_owned());
             }
         }
@@ -519,6 +535,10 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         &ctx.paths,
         Some(&inline),
     )?;
+    env.insert("OPENCODE_HARNESS_UMBRELLA".into(), umbrella.to_string());
+    if ctx.flags.model.is_some() && ctx.flags.allow_unknown_model && !ctx.flags.pick_model {
+        env.insert("OPENCODE_HARNESS_MANUAL_MODEL".into(), "true".into());
+    }
     if let Some(p) = picked_env {
         env.insert("LLM_PICKED_MODEL".into(), p);
     }

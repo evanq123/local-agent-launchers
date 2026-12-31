@@ -3,5 +3,5 @@ fn main() {
     if args != ["--orca-models-json"] {
         args.insert(0, "web".to_string());
     }
-    harness_core::run_main(|| dsh_harness::run(&args));
+    harness_core::run_main(|| dsh_harness::run_profile(&args, true));
 }

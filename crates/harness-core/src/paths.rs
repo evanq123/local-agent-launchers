@@ -2,8 +2,8 @@
 //!
 //! By default each harness uses its native home directory (`~/.pi/agent`,
 //! `~/.config/opencode`, `~/.omp/agent`, `~/.qwen`, `~/.dsh`, `~/.hermes`, `~/.vibe`),
-//! EXCEPT `openclaude` (`~/.openclaude`) and `opencodex` (`~/.opencodex`) which use
-//! dedicated directories so they never conflict with official `~/.claude` or `~/.codex`.
+//! except `openclaude`, `opencodex` and `openmuse`, which use dedicated directories
+//! to avoid conflicts with their official clients.
 //!
 //! Setting `LLM_HARNESS_HOME` switches all harnesses into portable isolated mode
 //! under `<LLM_HARNESS_HOME>/data/homes/<harness>`.
@@ -22,28 +22,14 @@ pub struct HarnessPaths {
     /// When true (tests or explicit `LLM_HARNESS_HOME`), keep every harness home
     /// strictly inside `data_dir/homes/<harness>`.
     pub isolated_homes: bool,
-    /// Optional legacy checkout root if `LLM_HARNESSES_ROOT` is set.
-    pub legacy_root: Option<PathBuf>,
 }
 
 impl HarnessPaths {
     pub fn resolve() -> Self {
-        let legacy_root = std::env::var("LLM_HARNESSES_ROOT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| expand_tilde(v.trim()));
-
         if let Ok(home) = std::env::var("LLM_HARNESS_HOME") {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
-                let base = expand_tilde(trimmed);
-                return Self {
-                    config_dir: base.join("config"),
-                    data_dir: base.join("data"),
-                    cache_dir: base.join("cache"),
-                    isolated_homes: true,
-                    legacy_root,
-                };
+                return Self::from_root(expand_tilde(trimmed));
             }
         }
 
@@ -53,7 +39,6 @@ impl HarnessPaths {
                 data_dir: proj.data_local_dir().to_path_buf(),
                 cache_dir: proj.cache_dir().to_path_buf(),
                 isolated_homes: false,
-                legacy_root,
             };
         }
 
@@ -63,7 +48,6 @@ impl HarnessPaths {
             data_dir: fallback.join("data"),
             cache_dir: fallback.join("cache"),
             isolated_homes: false,
-            legacy_root,
         }
     }
 
@@ -74,7 +58,6 @@ impl HarnessPaths {
             data_dir: base.join("data"),
             cache_dir: base.join("cache"),
             isolated_homes: true,
-            legacy_root: None,
         }
     }
 
@@ -100,6 +83,7 @@ impl HarnessPaths {
     ///
     /// - `openclaude` -> `~/.openclaude` (never conflicts with official `~/.claude`)
     /// - `opencodex`  -> `~/.opencodex`  (never conflicts with official `~/.codex`)
+    /// - `openmuse`   -> `$OPENMUSE_HOME` or `~/.openmuse`
     /// - `pi`         -> `$PI_CODING_AGENT_DIR` or `~/.pi/agent`
     /// - `opencode`   -> `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`
     /// - `omp`        -> `~/.omp/agent`
@@ -131,6 +115,8 @@ impl HarnessPaths {
                 .unwrap_or_else(|| user_home.join(".openclaude")),
             "opencodex" => env_dir("OPENCODEX_HOME")
                 .unwrap_or_else(|| user_home.join(".opencodex")),
+            "openmuse" => env_dir("OPENMUSE_HOME")
+                .unwrap_or_else(|| user_home.join(".openmuse")),
             "pi" => env_dir("PI_CODING_AGENT_DIR")
                 .unwrap_or_else(|| user_home.join(".pi").join("agent")),
             "opencode" => env_dir("XDG_CONFIG_HOME")
@@ -183,16 +169,11 @@ impl HarnessPaths {
             .join(format!("{sanitized}.json"))
     }
 
+    /// Relative files always resolve from the active configuration directory.
     pub fn resolve_path(&self, raw: &str) -> PathBuf {
         let expanded = expand_tilde(raw);
         if expanded.is_absolute() {
             return expanded;
-        }
-        if let Some(ref legacy) = self.legacy_root {
-            let candidate = legacy.join(&expanded);
-            if candidate.exists() {
-                return candidate;
-            }
         }
         self.config_dir.join(expanded)
     }

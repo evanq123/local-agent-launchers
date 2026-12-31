@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::auth::resolve_auth;
 use crate::cloud::CloudPolicy;
 use crate::config::{EndpointConfig, WorkspaceConfig};
-use crate::discovery::{discover_catalog, discover_inventory, Catalog, ModelInfo};
+use crate::discovery::{discover_catalog, discover_inventory, Catalog, InventoryRequest, ModelInfo};
 use crate::flags::WrapperFlags;
 use crate::installer::{current_binary, current_receipt, rollback};
 use crate::paths::HarnessPaths;
@@ -18,14 +18,56 @@ use crate::{Error, Result};
 pub struct OrcaPickerModel {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
     pub context_window: u64,
     pub reasoning: serde_json::Value,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub numeric_terminal_effort: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fast_mode: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct OrcaPickerPayload {
     pub selected: String,
     pub models: Vec<OrcaPickerModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<OrcaCapabilities>,
+}
+
+#[derive(Debug, Serialize)]
+struct OrcaCapabilities {
+    terminal_launch: TerminalLaunch,
+}
+
+#[derive(Debug, Serialize)]
+struct TerminalLaunch {
+    model: bool,
+    effort: bool,
+}
+
+impl OrcaPickerPayload {
+    /// Numeric requests use --effort only at launch. ACP and live controls stay discrete.
+    pub fn with_exact_terminal_effort(mut self, enabled: bool) -> Self {
+        for model in &mut self.models {
+            model.numeric_terminal_effort = enabled && model.reasoning.get("range").is_some();
+        }
+        self
+    }
+
+    /// Only wrappers that consume both flags on their interactive entry point opt in.
+    pub fn with_terminal_launch(mut self) -> Self {
+        self.capabilities = Some(OrcaCapabilities {
+            terminal_launch: TerminalLaunch {
+                model: true,
+                effort: true,
+            },
+        });
+        self
+    }
 }
 
 pub fn build_orca_picker_payload(
@@ -34,10 +76,29 @@ pub fn build_orca_picker_payload(
     wire_id: impl Fn(&str) -> String,
     default_if_missing: bool,
 ) -> OrcaPickerPayload {
-    let models: Vec<_> = models
+    picker_payload(models, current, wire_id, default_if_missing, false)
+}
+
+/// OpenClaude and OpenCodex use bare IDs and implement the --fast contract.
+pub fn build_fast_mode_picker_payload(
+    models: &[ModelInfo],
+    current: Option<&str>,
+) -> OrcaPickerPayload {
+    picker_payload(models, current, str::to_string, true, true)
+}
+
+fn picker_payload(
+    models: &[ModelInfo],
+    current: Option<&str>,
+    wire_id: impl Fn(&str) -> String,
+    default_if_missing: bool,
+    supports_fast: bool,
+) -> OrcaPickerPayload {
+    let mut models: Vec<_> = models
         .iter()
         .filter(|m| m.listed() && m.is_available_generation())
         .collect();
+    crate::order::sort_for_display(&mut models);
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     let selected_bare = match current {
         Some(c) if ids.contains(&c) => Some(c.to_string()),
@@ -49,18 +110,29 @@ pub fn build_orca_picker_payload(
         .iter()
         .map(|m| OrcaPickerModel {
             id: wire_id(&m.id),
-            name: m.id.clone(),
+            name: m.display_name().to_owned(),
+            engine: m.engine.clone(),
+            quant: m.quant.clone(),
             context_window: m.context_window,
+            fast_mode: supports_fast && m.fast_mode,
+            numeric_terminal_effort: false,
             reasoning: m
                 .reasoning
                 .as_ref()
-                .and_then(|r| serde_json::to_value(r).ok())
+                .and_then(|r| {
+                    let mut value = serde_json::to_value(r).ok()?;
+                    if r.exact_range().is_none() {
+                        value.as_object_mut()?.remove("range");
+                    }
+                    Some(value)
+                })
                 .unwrap_or_else(|| serde_json::json!({})),
         })
         .collect();
     OrcaPickerPayload {
         selected,
         models: rows,
+        capabilities: None,
     }
 }
 
@@ -116,10 +188,14 @@ pub fn select_model(
         ids.sort_unstable();
         return Ok(ids[0].to_string());
     }
-    let mut ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
-    ids.sort();
-    for (idx, id) in ids.iter().enumerate() {
-        eprintln!("{:2}. {}", idx + 1, id);
+    let choices = crate::order::display_order(models);
+    for (idx, model) in choices.iter().enumerate() {
+        let name = model.display_name();
+        if name == model.id {
+            eprintln!("{:2}. {}", idx + 1, name);
+        } else {
+            eprintln!("{:2}. {} [{}]", idx + 1, name, model.id);
+        }
     }
     eprint!("Model number: ");
     let _ = io::stderr().flush();
@@ -129,10 +205,10 @@ pub fn select_model(
         .trim()
         .parse()
         .map_err(|_| Error::msg("Invalid model selection"))?;
-    if chosen == 0 || chosen > ids.len() {
+    if chosen == 0 || chosen > choices.len() {
         return Err(Error::msg("Invalid model selection"));
     }
-    Ok(ids[chosen - 1].clone())
+    Ok(choices[chosen - 1].id.clone())
 }
 
 /// Resolved runtime context for a harness invocation.
@@ -145,6 +221,13 @@ pub struct LaunchContext {
 }
 
 impl LaunchContext {
+    pub fn allows_exact_effort(&self) -> bool {
+        self.endpoint
+            .compat
+            .reasoning_transport
+            .allows_exact_effort()
+    }
+
     pub fn load(
         harness: &str,
         raw_args: &[String],
@@ -153,7 +236,12 @@ impl LaunchContext {
     ) -> Result<Self> {
         let paths = HarnessPaths::resolve();
         let config = WorkspaceConfig::load(&paths)?;
-        let flags = crate::flags::parse_wrapper_flags(raw_args, consume_model, consume_provider)?;
+        let flags = crate::flags::parse_launch_flags(
+            raw_args,
+            consume_model,
+            consume_provider,
+            consume_model && matches!(harness, "openclaude" | "opencodex"),
+        )?;
         let endpoint = config.resolve_endpoint(
             harness,
             flags.endpoint.as_deref(),
@@ -161,7 +249,7 @@ impl LaunchContext {
             flags.api_key_env.as_deref(),
             flags.wire_api,
         )?;
-        let cloud = config.resolve_cloud_policy(harness, &flags.allow_cloud);
+        let cloud = config.launch_policy(harness, &flags.allow_cloud, &endpoint);
         Ok(Self {
             paths,
             config,
@@ -174,10 +262,91 @@ impl LaunchContext {
     /// For selection only. Pass through select_model or retain_launch_models
     /// before writing provider settings. Listings always use discover().
     pub fn launch_inventory(&self, force_refresh: bool) -> Result<Vec<ModelInfo>> {
-        Ok(self.inventory(force_refresh)?.models)
+        self.launch_inventory_for(force_refresh, self.flags.model.as_deref())
     }
 
-    fn inventory(&self, force_refresh: bool) -> Result<Catalog> {
+    /// Some clients use a native provider prefix or a model/effort tuple.
+    /// Test the actual endpoint ID, never the formatted native argument.
+    pub fn launch_inventory_for(&self, refresh: bool, explicit: Option<&str>) -> Result<Vec<ModelInfo>> {
+        Ok(self.launch_catalog(refresh, explicit)?.models)
+    }
+
+    fn launch_catalog(&self, refresh: bool, explicit: Option<&str>) -> Result<Catalog> {
+        let manual = explicit.filter(|_| self.flags.allow_unknown_model && !self.flags.pick_model);
+        if let Some(id) = explicit {
+            if id.is_empty() || id.trim() != id || id.chars().any(char::is_control) {
+                return Err(Error::msg("Expected a non-empty model ID without control characters."));
+            }
+            if self.endpoint.compat.exclude_models.iter().any(|pattern| crate::config::glob_match(pattern, id)) {
+                return Err(Error::msg("The selected model is excluded by this endpoint's policy."));
+            }
+        }
+        let mut catalog = self.inventory(InventoryRequest::Launch { refresh, manual })?;
+        if let Some(id) = manual {
+            // Filtering out a known disabled model must not turn it into an unknown one.
+            if catalog.models.iter().any(|m| m.id == id && !m.is_available_generation()) {
+                return Err(Error::msg("The requested model is unavailable for generation."));
+            }
+            if !self.flags.fast && !catalog.models.iter().any(|m| m.id == id) {
+                catalog.models.push(ModelInfo::synthetic(id, &self.config.defaults, &self.config.model_overrides));
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// Resolve both terminal and ACP controls before mutating the client's
+    /// home or starting an adapter. No fallback to a different fast route.
+    pub fn select_model_with_effort(
+        &self,
+        models: &mut Vec<ModelInfo>,
+        saved: Option<&str>,
+        pick: bool,
+    ) -> Result<(String, Option<String>)> {
+        self.select_launch_model(models, saved, pick, false)
+    }
+
+    pub fn select_launch_model(
+        &self,
+        models: &mut Vec<ModelInfo>,
+        saved: Option<&str>,
+        pick: bool,
+        exact_transport: bool,
+    ) -> Result<(String, Option<String>)> {
+        let explicit = self.flags.model.as_deref();
+        let requested = explicit.or(saved.filter(|_| !pick));
+        if self.flags.fast
+            && let Some(id) = requested
+            && !models.iter().any(|m| m.id == id)
+        {
+            return Err(Error::msg(format!(
+                "Cannot use --fast with unknown model '{id}'. Choose a catalog model with fast_mode: true."
+            )));
+        }
+        let selected = select_model(
+            models,
+            saved,
+            explicit,
+            pick,
+            self.flags.allow_unknown_model,
+            &self.config.defaults,
+            &self.config.model_overrides,
+        )?;
+        let model = models.iter().find(|m| m.id == selected);
+        if self.flags.fast && !model.is_some_and(|m| m.fast_mode && m.is_available_generation()) {
+            return Err(Error::msg(format!(
+                "Model '{selected}' does not advertise fast_mode: true. Omit --fast or choose a supported model."
+            )));
+        }
+        let effort = crate::reasoning::resolve_launch_effort(
+            self.flags.effort.as_deref(),
+            model.and_then(|m| m.reasoning.as_ref()),
+            &selected,
+            exact_transport,
+        )?;
+        Ok((selected, effort))
+    }
+
+    fn inventory(&self, request: InventoryRequest<'_>) -> Result<Catalog> {
         let auth = resolve_auth(&self.endpoint, &self.paths)?;
         discover_inventory(
             &self.endpoint,
@@ -185,7 +354,7 @@ impl LaunchContext {
             &self.config.defaults,
             &self.config.model_overrides,
             &self.paths,
-            force_refresh,
+            request,
         )
     }
 
@@ -227,17 +396,22 @@ pub fn handle_common_subcommand(
         }
         // Embedded routers need the current exact route across a refresh.
         // Never write this launch-specific response into the public catalog.
-        "--router-catalog" if args.len() >= 2 => {
-            let ctx = LaunchContext::load(harness, &[], false, false)?;
-            let mut cat = ctx.inventory(args.get(2).is_some_and(|a| a == "--refresh"))?;
-            cat.models.retain(|m| m.listed() || m.id == args[1]);
+        "--router-catalog" => {
+            let selected = args.get(1).map(String::as_str);
+            let options = args.get(2..).unwrap_or_default();
+            let ctx = LaunchContext::load(harness, options, false, false)?;
+            let refresh = selected.is_none() || options.iter().any(|a| a == "--refresh");
+            let mut cat = ctx.launch_catalog(refresh, selected)?;
+            cat.models.retain(|m| m.listed() || Some(m.id.as_str()) == selected);
+            crate::order::sort_for_display(&mut cat.models);
             println!("{}", serde_json::to_string(&cat)?);
             Ok(Some(0))
         }
         "catalog" => {
             let refresh = args.iter().any(|a| a == "--refresh");
             let ctx = LaunchContext::load(harness, &args[1..], false, false)?;
-            let cat = ctx.discover(refresh)?;
+            let mut cat = ctx.discover(refresh)?;
+            crate::order::sort_for_display(&mut cat.models);
             println!("{}", serde_json::to_string_pretty(&cat)?);
             Ok(Some(0))
         }

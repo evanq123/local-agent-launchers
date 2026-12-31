@@ -39,13 +39,15 @@ fn openclaude_uses_isolated_home_and_generic_profiles_without_hardcoded_models()
     let settings: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join("settings.json")).unwrap()).unwrap();
     let opts = settings["modelPicker"]["options"].as_array().unwrap();
-    assert_eq!(opts[0]["model"], "qwen3:32b");
-    assert_eq!(opts[0]["behavesAs"], "claude-sonnet-4-20250514");
-    assert_eq!(opts[1]["behavesAs"], "claude-opus-4-7");
+    assert_eq!(opts[0]["model"], "custom-big-model");
+    assert_eq!(opts[0]["behavesAs"], "claude-opus-4-7");
+    assert_eq!(opts[1]["model"], "qwen3:32b");
+    assert_eq!(opts[1]["behavesAs"], "claude-sonnet-4-20250514");
 
     let env = build_env(
         &BTreeMap::from([
             ("ANTHROPIC_API_KEY".into(), "leaked".into()),
+            ("OPENCLAUDE_ACP_OPTIONS".into(), "inherited".into()),
             ("OTEL_EXPORTER_OTLP_ENDPOINT".into(), "http://bad".into()),
         ]),
         &home,
@@ -62,6 +64,7 @@ fn openclaude_uses_isolated_home_and_generic_profiles_without_hardcoded_models()
     assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:11434");
     assert_eq!(env["ANTHROPIC_CUSTOM_HEADERS"], "X-Workload: interactive");
     assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!env.contains_key("OPENCLAUDE_ACP_OPTIONS"));
     assert!(!env.contains_key("OTEL_EXPORTER_OTLP_ENDPOINT"));
 
     let plugin = ensure_router_plugin(&paths).unwrap();
@@ -96,12 +99,17 @@ fn openclaude_acp_patches_dedup_split_consolidated_assistant_messages() {
     fs::write(
         root.join("v1/acp-agent.js"),
         concat!(
+            "export function options(sessionMeta) {\n",
+            "const userProvidedOptions = sessionMeta?.claudeCode?.options;\n",
+            "return userProvidedOptions;\n}\n",
+            "function stream() {\n",
             "const attachUsageModel = (update) => {\n    return update;\n};\n",
             "const u = { used: totalTokens,\n                    size: session.contextWindowSize, };\n",
             "                            const streamed = streamedBlocksOf(message.parent_tool_use_id);\n",
             "                            content = unstreamedRemainder(message.message, streamed, currentStreamMessageId);\n",
             "                            streamed.length = 0;\n",
             "                            droppedStreams.delete(message.parent_tool_use_id ?? \"\");\n",
+            "}\n",
         ),
     )
     .unwrap();
@@ -150,6 +158,7 @@ fn openclaude_acp_patches_dedup_split_consolidated_assistant_messages() {
 
     let v1 = fs::read_to_string(root.join("v1/acp-agent.js")).unwrap();
     assert!(!v1.contains("streamed.length = 0;"));
+    assert!(v1.contains("OPENCLAUDE_ACP_OPTIONS"));
     let v2 = fs::read_to_string(root.join("v2/stream.js")).unwrap();
     assert!(v2.contains("if (!ownText)\n            this.streamedBlocks.length = 0;"));
 
@@ -159,6 +168,20 @@ fn openclaude_acp_patches_dedup_split_consolidated_assistant_messages() {
 import { pathToFileURL } from 'node:url';
 
 const { unstreamedRemainder } = await import(pathToFileURL(process.argv[1]).href);
+const { options } = await import(new URL("v1/acp-agent.js", pathToFileURL(process.argv[1])));
+const client = { settings: "native.json", extraArgs: { verbose: "" } };
+const meta = { claudeCode: { options: client } };
+delete process.env.OPENCLAUDE_ACP_OPTIONS;
+assert.equal(options(meta), client);
+process.env.OPENCLAUDE_ACP_OPTIONS = JSON.stringify({
+  model: "example", extraArgs: { "fast-mode": "on" }, effort: "high"
+});
+assert.deepEqual(options(meta), {
+  model: "example", settings: "native.json", effort: "high",
+  extraArgs: { verbose: "", "fast-mode": "on" }
+});
+assert.throws(() => options({ claudeCode: { options: { model: "other" } } }), /--fast/);
+assert.throws(() => options({ claudeCode: { options: { extraArgs: { model: "other" } } } }), /--fast/);
 
 // Case 1: fast held thinking + streamed text + split consolidated [thinking], [tool_use], [text]
 const s1 = [

@@ -61,34 +61,66 @@ pub fn native_effort(home: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn merge_managed_yaml_block(
-    existing: &str,
+fn prepare_patch(
+    path: &Path,
     start_marker: &str,
     end_marker: &str,
     rows: &[Value],
+    cloud: &CloudPolicy,
 ) -> Result<String> {
-    let body = serde_yaml_ng::to_string(rows)
-        .map_err(|e| Error::msg(format!("Failed serializing DSH YAML: {e}")))?;
-    let managed = format!("{start_marker}\n{}{end_marker}\n", body);
-
-    let trimmed = existing.trim();
-    let cleaned = if trimmed == "[]" { "" } else { existing };
-
-    if let Some(s_idx) = cleaned.find(start_marker)
-        && let Some(e_rel) = cleaned[s_idx..].find(end_marker) {
-            let mut end_idx = s_idx + e_rel + end_marker.len();
-            if cleaned[end_idx..].starts_with('\n') {
-                end_idx += 1;
-            }
-            return Ok(format!("{}{}{}", &cleaned[..s_idx], managed, &cleaned[end_idx..]));
-        }
-
-    let stripped = cleaned.trim_end_matches('\n');
-    if stripped.is_empty() {
-        Ok(managed)
-    } else {
-        Ok(format!("{stripped}\n\n{managed}"))
+    let invalid = || Error::msg("Cannot safely merge DSH profile. Check cordis.patch.yml or use a separate LLM_HARNESS_HOME.");
+    if path.is_symlink() {
+        return Err(invalid());
     }
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let existing = if text.trim() == "[]" { "" } else { &text };
+    let mut output = String::new();
+    let mut inside = false;
+    let mut inserted = false;
+    let body = serde_yaml_ng::to_string(rows).map_err(|_| invalid())?;
+    let managed = format!("{start_marker}\n{body}{end_marker}\n");
+    let mut native = String::new();
+    for line in existing.split_inclusive('\n') {
+        match line.trim_end() {
+            marker if marker == start_marker && !inserted => {
+                inside = true;
+                inserted = true;
+                output.push_str(&managed);
+            }
+            marker if marker == end_marker && inside => inside = false,
+            marker if marker == start_marker || marker == end_marker => return Err(invalid()),
+            _ if inside => {}
+            _ => {
+                native.push_str(line);
+                output.push_str(line);
+            }
+        }
+    }
+    if inside {
+        return Err(invalid());
+    }
+    let patches: Option<Vec<Value>> = serde_yaml_ng::from_str(&native).map_err(|_| invalid())?;
+    for patch in patches.unwrap_or_default() {
+        if patch["id"] == "llm-pi-ai" && let Some(providers) = patch["config"].get("providers") {
+            for name in providers.as_object().ok_or_else(invalid)?.keys() {
+                if name == DSH_PROVIDER || !cloud.allows(name) {
+                    return Err(Error::msg("DSH provider conflicts with launcher policy. Allow trusted providers explicitly or use a separate LLM_HARNESS_HOME."));
+                }
+            }
+        }
+    }
+    if !inserted {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&managed);
+    }
+    serde_yaml_ng::from_str::<Vec<Value>>(&output).map_err(|_| invalid())?;
+    Ok(output)
 }
 
 fn privacy_base_rows(cloud: &CloudPolicy) -> Vec<Value> {
@@ -151,7 +183,7 @@ pub fn configure(
 ) -> Result<()> {
     ensure_private_dir(home)?;
     let mut model_entries = Vec::with_capacity(models.len());
-    for m in models {
+    for m in harness_core::order::display_order(models) {
         let modalities: Vec<&str> = m
             .input_modalities
             .iter()
@@ -217,28 +249,23 @@ pub fn configure(
         rows.push(json!({"id": "agent-default-model", "config": default_cfg}));
     }
 
+    // Validate all three files before replacing any of them.
     let home_patch = home.join("cordis.patch.yml");
-    let existing_home = fs::read_to_string(&home_patch).unwrap_or_default();
-    let merged_home = merge_managed_yaml_block(&existing_home, HOME_START, HOME_END, &rows)?;
-    atomic_write_str(&home_patch, &merged_home, 0o600)?;
-
     let web_patch = home.join("profiles/web/cordis.patch.yml");
-    if let Some(parent) = web_patch.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let existing_web = fs::read_to_string(&web_patch).unwrap_or_default();
-    let merged_web = merge_managed_yaml_block(&existing_web, WEB_START, WEB_END, &privacy_web_rows())?;
-    atomic_write_str(&web_patch, &merged_web, 0o600)?;
-
+    let mut updates = vec![
+        (&home_patch, prepare_patch(&home_patch, HOME_START, HOME_END, &rows, cloud)?),
+        (&web_patch, prepare_patch(&web_patch, WEB_START, WEB_END, &privacy_web_rows(), cloud)?),
+    ];
+    let acp_patch = home.join("profiles/acp/cordis.patch.yml");
     if let Some(m) = effective {
-        let acp_patch = home.join("profiles/acp/cordis.patch.yml");
-        if let Some(parent) = acp_patch.parent() {
+        let acp_rows = [json!({"id": "acp", "config": {"provider": DSH_PROVIDER, "model": m.id}})];
+        updates.push((&acp_patch, prepare_patch(&acp_patch, ACP_START, ACP_END, &acp_rows, cloud)?));
+    }
+    for (path, text) in updates {
+        if let Some(parent) = path.parent() {
             ensure_private_dir(parent)?;
         }
-        let existing_acp = fs::read_to_string(&acp_patch).unwrap_or_default();
-        let acp_rows = vec![json!({"id": "acp", "config": {"provider": DSH_PROVIDER, "model": m.id}})];
-        let merged_acp = merge_managed_yaml_block(&existing_acp, ACP_START, ACP_END, &acp_rows)?;
-        atomic_write_str(&acp_patch, &merged_acp, 0o600)?;
+        atomic_write_str(path, &text, 0o600)?;
     }
 
     if let Some(sel) = selected {
@@ -382,6 +409,10 @@ pub fn install(paths: &HarnessPaths, _cfg: &WorkspaceConfig) -> Result<()> {
 }
 
 pub fn run(raw_args: &[String]) -> Result<i32> {
+    run_profile(raw_args, false)
+}
+
+pub fn run_profile(raw_args: &[String], web: bool) -> Result<i32> {
     let args = if raw_args.first().map(|s| s.as_str()) == Some("--") {
         &raw_args[1..]
     } else {
@@ -399,6 +430,11 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
             |id| serde_json::to_string(&json!([DSH_PROVIDER, id])).unwrap_or_default(),
             true,
         );
+        let payload = if web {
+            payload
+        } else {
+            payload.with_terminal_launch()
+        };
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -426,8 +462,6 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     }
 
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.launch_inventory(true)?;
-
     let explicit_clean: Option<String> = ctx.flags.model.as_deref().map(|raw| {
         if raw.starts_with('[')
             && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw)
@@ -438,6 +472,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         raw.to_string()
     });
 
+    let mut models = ctx.launch_inventory_for(true, explicit_clean.as_deref())?;
     let saved = native_selection(&home);
     let selected = select_model(
         &mut models,

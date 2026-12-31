@@ -61,7 +61,9 @@ async function loadGateway(context) {
   } else {
     const bin = process.env.OPENCODE_HARNESS_BIN || 'opencode'
     const picked = process.env.LLM_PICKED_MODEL
-    const args = picked ? ['--router-catalog', picked] : ['catalog', '--refresh']
+    const args = picked ? ['--router-catalog', picked] : ['--router-catalog']
+    if (picked && process.env.OPENCODE_HARNESS_MANUAL_MODEL === 'true') args.push('--allow-unknown-model')
+    if (process.env.OPENCODE_HARNESS_UMBRELLA === 'true') args.unshift('opencode')
     const {stdout} = await execute(bin, args, {
       env: process.env,
       timeout: 30000,
@@ -69,7 +71,17 @@ async function loadGateway(context) {
     })
     catalog = JSON.parse(stdout)
   }
-  if (catalog.gateway_status !== 'ready') throw new Error('Endpoint is unavailable')
+  const explicit = catalog.source === 'explicit' && catalog.gateway_status === 'unverified' &&
+    process.env.OPENCODE_HARNESS_MANUAL_MODEL === 'true' &&
+    catalog.models?.length === 1 && catalog.models[0].id === process.env.LLM_PICKED_MODEL
+  if (catalog.gateway_status !== 'ready' && !explicit) throw new Error('Endpoint is unavailable')
+  // A cached or externally supplied catalog cannot choose where to send the key.
+  const endpoint = process.env.LLM_GATEWAY_URL
+  if (!endpoint || typeof catalog.gateway_url !== 'string' ||
+      catalog.gateway_url.replace(/\/+$/, '') !== endpoint) {
+    throw new Error('Catalog does not match the selected endpoint')
+  }
+  catalog.gateway_url = endpoint
   const apiKey = process.env.LLM_GATEWAY_API_KEY || 'local-no-key'
   const disableTimeouts = process.env.OPENCODE_HARNESS_DISABLE_TIMEOUTS !== '0'
   const allowChatTemplate = process.env.OPENCODE_HARNESS_REASONING_TRANSPORT !== 'none'
@@ -94,7 +106,7 @@ async function loadGateway(context) {
         id: m.id,
         modelID: m.id,
         providerID: 'llm',
-        name: m.id,
+        name: typeof m.name === 'string' && !/[\x00-\x1f\x7f-\x9f]/u.test(m.name) && m.name.trim() || m.id,
         capabilities: {
           tools: true,
           input: modalities.length ? modalities : ['text'],

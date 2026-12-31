@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cloud::CloudPolicy;
+use crate::cloud::{CloudPolicy, CLOUD_PROVIDERS};
 use crate::paths::HarnessPaths;
 use crate::Result;
 
@@ -102,12 +102,14 @@ pub const VENDOR_ENV_PREFIXES: &[&str] = &[
     "MINIMAX_",
     "MISTRAL_",
     "MOONSHOT_",
+    "MUSE_",
     "NOUS_",
     "NVIDIA_",
     "OLLAMA_",
     "OPENAI_",
     "OPENCODE_GO_",
     "OPENCODE_ZEN_",
+    "OPENMUSE_",
     "OPENROUTER_",
     "OTARI_",
     "PERPLEXITY_",
@@ -177,20 +179,39 @@ pub fn build_private_env(
     let mut env = BTreeMap::new();
 
     for (key, value) in inherited {
+        // Windows environment names are case-insensitive. Check all spellings
+        // before applying policy, including aliases inherited from a shell.
+        let upper = key.to_ascii_uppercase();
+        let name = upper.as_str();
         // Always strip OTel & telemetry destination overrides.
-        if key.starts_with("OTEL_") || ALWAYS_STRIP_TELEMETRY_EXACT.contains(&key.as_str()) {
+        if name.starts_with("OTEL_") || ALWAYS_STRIP_TELEMETRY_EXACT.contains(&name) {
             continue;
         }
         // Harness-specific forced strips (e.g. inherited VIBE_*, HERMES_* overrides).
-        if extra_strip_prefixes.iter().any(|p| key.starts_with(p)) {
+        if extra_strip_prefixes.iter().any(|p| name.starts_with(p)) {
             continue;
         }
-        let is_vendor = VENDOR_ENV_EXACT.contains(&key.as_str())
-            || VENDOR_ENV_PREFIXES.iter().any(|p| key.starts_with(p));
-        if is_vendor && !cloud_policy.preserves_env_var(key) {
+        let is_vendor = VENDOR_ENV_EXACT.contains(&name)
+            || VENDOR_ENV_PREFIXES.iter().any(|p| name.starts_with(p));
+        if is_vendor && !cloud_policy.preserves_env_var(name) {
             continue;
         }
-        env.insert(key.clone(), value.clone());
+        // A cloud opt-in can independently authorize a native vendor key also
+        // used by a profile. Never infer that permission for custom aliases.
+        if cloud_policy.gateway_vars.contains(name)
+            && !(is_vendor && CLOUD_PROVIDERS.iter().any(|p| p.primary_key_env == name))
+        {
+            continue;
+        }
+        // Even a custom variable with no known vendor prefix must go through
+        // the explicit cloud credential policy below.
+        if cloud_policy.credentials.values().any(|credential| {
+            credential.env_var.as_deref().is_some_and(|var| var.eq_ignore_ascii_case(name))
+        }) {
+            continue;
+        }
+        let target = if cfg!(windows) && is_vendor { upper } else { key.clone() };
+        env.insert(target, value.clone());
     }
 
     // Inject explicitly configured cloud provider credentials (e.g. from key files).
@@ -240,6 +261,18 @@ pub fn build_private_env(
     // Only force PI_OFFLINE=1 when local-only; cloud opt-in allows Pi/OMP cloud calls.
     if matches!(harness, "pi" | "omp") && cloud_policy.is_local_only() {
         env.insert("PI_OFFLINE".to_string(), "1".to_string());
+    }
+
+    // Strip aliases even in cloud=all and even on case-insensitive Windows.
+    // Each launcher now adds only the credential chosen for this destination.
+    env.retain(|name, _| {
+        !matches!(
+            name.to_ascii_uppercase().as_str(),
+            "LLM_GATEWAY_API_KEY" | "LLM_API_KEY" | "LLM_GATEWAY_KEY_FILE" | crate::auth::GATEWAY_SCOPE
+        )
+    });
+    if let Some(scope) = &cloud_policy.gateway_scope {
+        env.insert(crate::auth::GATEWAY_SCOPE.into(), scope.clone());
     }
 
     Ok(env)

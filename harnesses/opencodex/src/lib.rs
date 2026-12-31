@@ -11,7 +11,7 @@ use harness_core::auth::resolve_auth;
 use harness_core::cloud::CloudPolicy;
 use harness_core::config::{EndpointConfig, WorkspaceConfig};
 use harness_core::contract::{
-    build_orca_picker_payload, handle_common_subcommand, select_model, LaunchContext,
+    build_fast_mode_picker_payload, handle_common_subcommand, LaunchContext,
 };
 use harness_core::discovery::ModelInfo;
 use harness_core::flags::is_meta_flag;
@@ -27,7 +27,6 @@ use harness_core::platform::{
     write_json_pretty, FileLock, Platform,
 };
 use harness_core::privacy::build_private_env;
-use harness_core::reasoning::resolve_effort;
 use harness_core::{Error, Result};
 use serde_json::{json, Value};
 use toml_edit::{value, DocumentMut, Item, Table};
@@ -52,8 +51,8 @@ pub fn native_selection(home: &Path) -> Option<String> {
 }
 
 pub fn codex_catalog(models: &[ModelInfo]) -> Value {
-    let rows: Vec<Value> = models
-        .iter()
+    let rows: Vec<Value> = harness_core::order::display_order(models)
+        .into_iter()
         .enumerate()
         .map(|(i, m)| {
             let levels: Vec<Value> = m
@@ -78,9 +77,9 @@ pub fn codex_catalog(models: &[ModelInfo]) -> Value {
                 .filter(|x| matches!(x.as_str(), "text" | "image" | "audio"))
                 .map(|s| s.as_str())
                 .collect();
-            json!({
+            let mut row = json!({
                 "slug": m.id,
-                "display_name": m.id,
+                "display_name": m.display_name(),
                 "description": m.name,
                 "supported_reasoning_levels": levels,
                 "default_reasoning_level": default_level,
@@ -105,7 +104,16 @@ pub fn codex_catalog(models: &[ModelInfo]) -> Value {
                 "model_messages": {
                     "instructions_template": "You are OpenCodex, a coding assistant. Inspect the working directory, follow its instructions, make the requested changes, and verify your work. Use the available tools to act on the user's request. Be concise and report actual results."
                 }
-            })
+            });
+            // Codex and its ACP adapter both check the model's advertised
+            // tiers. This declares support without selecting a default tier.
+            if m.fast_mode && m.is_available_generation() {
+                row["additional_speed_tiers"] = json!(["fast"]);
+                row["service_tiers"] = json!([{
+                    "id": "priority", "name": "Fast", "description": "Request faster responses"
+                }]);
+            }
+            row
         })
         .collect();
     json!({ "models": rows })
@@ -443,22 +451,31 @@ pub fn install_acp(paths: &HarnessPaths) -> Result<PathBuf> {
     Ok(adapter_bin)
 }
 
-fn effort_args(requested: Option<&str>, models: &[ModelInfo], selected: &str) -> Result<Vec<String>> {
-    let profile = models.iter().find(|m| m.id == selected).and_then(|m| m.reasoning.as_ref());
-    // Keep the override local to this invocation, including exec resume.
-    Ok(match resolve_effort(requested, profile, selected)? {
-        Some(level) => vec!["-c".into(), format!("model_reasoning_effort={}", value(level))],
-        None => vec![],
-    })
+// Keep overrides local to this invocation, including exec resume and ACP.
+fn launch_overrides(effort: Option<&str>, fast: bool) -> impl Iterator<Item = (&'static str, &str)> {
+    [
+        ("model_reasoning_effort", effort),
+        ("service_tier", fast.then_some("fast")),
+    ]
+    .into_iter()
+    .filter_map(|(key, val)| val.map(|v| (key, v)))
+}
+
+fn override_args(effort: Option<&str>, fast: bool) -> Vec<String> {
+    launch_overrides(effort, fast)
+        .flat_map(|(key, val)| ["-c".into(), format!("{key}={}", value(val))])
+        .collect()
 }
 
 #[test]
 fn effort_override_is_explicit_and_quoted() {
-    assert!(effort_args(None, &[], "model").unwrap().is_empty());
+    assert!(override_args(None, false).is_empty());
+    assert_eq!(override_args(None, true), ["-c", r#"service_tier="fast""#]);
     for level in ["none", "thinking", "high"] {
-        let args = effort_args(Some(level), &[], "model").unwrap();
+        let args = override_args(Some(level), true);
         assert_eq!(args[0], "-c");
         assert_eq!(args[1], format!(r#"model_reasoning_effort="{level}""#));
+        assert_eq!(&args[2..], ["-c", r#"service_tier="fast""#]);
     }
 }
 
@@ -479,7 +496,7 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         let models = cat.generation_models();
         let home = ctx.paths.harness_home(HARNESS_NAME);
         let current = native_selection(&home);
-        let payload = build_orca_picker_payload(&models, current.as_deref(), |id| id.to_string(), true);
+        let payload = build_fast_mode_picker_payload(&models, current.as_deref());
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(0);
     }
@@ -495,49 +512,66 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
         return Ok(code);
     }
 
-    if args.first().map(|s| s.as_str()) == Some("--acp") {
-        return launch_acp(&args[1..]);
-    }
-
+    let acp = args.first().is_some_and(|s| s == "--acp");
+    let args = if acp { &args[1..] } else { args };
     let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
     let home = ctx.paths.harness_home(HARNESS_NAME);
-    ensure_private_dir(&home)?;
-    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME)?;
+    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME);
+    // Ordinary launches should still report a missing installation offline.
+    // For --fast, report a rejected model even without a client installed.
+    if !ctx.flags.fast && let Err(err) = executable {
+        return Err(err);
+    }
 
     let is_admin = matches!(
         ctx.flags.passthrough.first().map(|s| s.as_str()),
         Some("plugin" | "plugins")
     );
-    if is_admin || is_meta_flag(&ctx.flags.passthrough) {
+    if !acp && !ctx.flags.fast && (is_admin || is_meta_flag(&ctx.flags.passthrough)) {
+        ensure_private_dir(&home)?;
+        let executable = executable?;
         let env = build_env(&current_env(), &home, None, &ctx.cloud, &ctx.paths)?;
         return exec_replace(&executable, &ctx.flags.passthrough, &env);
     }
 
     let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-    let mut models = ctx.launch_inventory(true)?;
+    let mut models = ctx.launch_inventory(!acp)?;
     let saved = native_selection(&home);
-    let selected = select_model(
-        &mut models,
-        saved.as_deref(),
-        ctx.flags.model.as_deref(),
-        ctx.flags.pick_model,
-        ctx.flags.allow_unknown_model,
-        &ctx.config.defaults,
-        &ctx.config.model_overrides,
-    )?;
-
-    configure(&home, &models, Some(&selected), &ctx.endpoint, true)?;
-    let env = build_env(
-        &current_env(),
+    let (selected, effort) =
+        ctx.select_model_with_effort(&mut models, saved.as_deref(), !acp && ctx.flags.pick_model)?;
+    let executable = executable?;
+    let acp_runtime = if acp {
+        Some((Node::resolve(">=22")?, install_acp(&ctx.paths)?))
+    } else {
+        None
+    };
+    let startup_model = if acp {
+        saved.as_deref().unwrap_or(&selected)
+    } else {
+        &selected
+    };
+    configure(&home, &models, Some(startup_model), &ctx.endpoint, !acp)?;
+    let inherited = current_env();
+    let mut env = build_env(
+        &inherited,
         &home,
         Some(auth.client_key()),
         &ctx.cloud,
         &ctx.paths,
     )?;
 
-    let mut final_args = Vec::new();
-    final_args.extend(effort_args(ctx.flags.effort.as_deref(), &models, &selected)?);
-    if ctx.flags.model.is_some() || ctx.flags.pick_model {
+    if let Some((runtime, adapter)) = acp_runtime {
+        env.insert("CODEX_PATH".into(), executable.display().to_string());
+        env.insert("MODEL_PROVIDER".into(), "llm".into());
+        let instructions = env.remove("OPENCODEX_INSTRUCTIONS").unwrap_or_default();
+        let options = acp_options(&selected, effort.as_deref(), ctx.flags.fast, &instructions);
+        env.insert("CODEX_CONFIG".into(), serde_json::to_string(&options)?);
+        runtime.apply(&mut env);
+        return exec_replace(&adapter, &[], &env);
+    }
+
+    let mut final_args = override_args(effort.as_deref(), ctx.flags.fast);
+    if ctx.flags.model.is_some() || ctx.flags.pick_model || ctx.flags.fast {
         final_args.push("--model".into());
         final_args.push(selected);
     }
@@ -546,57 +580,29 @@ pub fn run(raw_args: &[String]) -> Result<i32> {
     exec_replace(&executable, &final_args, &env)
 }
 
-fn launch_acp(args: &[String]) -> Result<i32> {
-    let ctx = LaunchContext::load(HARNESS_NAME, args, true, false)?;
-    let home = ctx.paths.harness_home(HARNESS_NAME);
-    ensure_private_dir(&home)?;
-    let executable = current_binary(&ctx.paths.install_root(HARNESS_NAME), HARNESS_NAME)?;
-    let runtime = Node::resolve(">=22")?;
-    let adapter = install_acp(&ctx.paths)?;
-    let auth = resolve_auth(&ctx.endpoint, &ctx.paths)?;
-
-    let mut models = ctx.launch_inventory(false)?;
-    let saved = native_selection(&home);
-    let selected = select_model(
-        &mut models,
-        saved.as_deref(),
-        ctx.flags.model.as_deref(),
-        false,
-        ctx.flags.allow_unknown_model,
-        &ctx.config.defaults,
-        &ctx.config.model_overrides,
-    )?;
-
-    configure(
-        &home,
-        &models,
-        saved.as_deref().or(Some(&selected)),
-        &ctx.endpoint,
-        false,
-    )?;
-
-    let inherited = current_env();
-    let instructions = inherited.get("OPENCODEX_INSTRUCTIONS").cloned().unwrap_or_default();
-    let mut env = build_env(
-        &inherited,
-        &home,
-        Some(auth.client_key()),
-        &ctx.cloud,
-        &ctx.paths,
-    )?;
-    env.remove("OPENCODEX_INSTRUCTIONS");
-    env.insert("CODEX_PATH".into(), executable.display().to_string());
-    env.insert("MODEL_PROVIDER".into(), "llm".into());
-    let mut options = serde_json::Map::new();
-    options.insert("model".into(), json!(selected));
-    if !instructions.is_empty() {
-        options.insert("developer_instructions".into(), json!(instructions));
+fn acp_options(selected: &str, effort: Option<&str>, fast: bool, instructions: &str) -> Value {
+    let mut options = json!({"model": selected});
+    for (key, val) in launch_overrides(effort, fast) {
+        options[key] = json!(val);
     }
-    env.insert(
-        "CODEX_CONFIG".into(),
-        serde_json::to_string(&Value::Object(options))?,
-    );
+    if !instructions.is_empty() {
+        options["developer_instructions"] = json!(instructions);
+    }
+    options
+}
 
-    runtime.apply(&mut env);
-    exec_replace(&adapter, &[], &env)
+#[test]
+fn acp_speed_and_effort_are_independent() {
+    assert_eq!(acp_options("chat", None, false, ""), json!({"model": "chat"}));
+    assert_eq!(
+        acp_options("chat", None, true, ""),
+        json!({"model": "chat", "service_tier": "fast"})
+    );
+    assert_eq!(
+        acp_options("chat", Some("high"), true, "custom"),
+        json!({
+            "model": "chat", "service_tier": "fast",
+            "model_reasoning_effort": "high", "developer_instructions": "custom"
+        })
+    );
 }

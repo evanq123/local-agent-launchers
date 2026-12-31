@@ -437,8 +437,7 @@ fn windows_executable(dir: &Path, name: &str, pathext: &str) -> Option<PathBuf> 
         .find(|path| path.is_file())
 }
 
-#[cfg(not(windows))]
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }

@@ -8,7 +8,9 @@ import tarfile
 import tomllib
 import zipfile
 
-BINS = "llm-harnesses openclaude opencodex opencode opencode2 qwencode qwen pi omp dsh dsh-web hermes vibe vibe-acp".split()
+BINS = "llm-harnesses openclaude opencodex openmuse opencode opencode2 qwencode qwen pi omp dsh dsh-web hermes vibe vibe-acp".split()
+# Launchers before 0.6.0 reject any additional members in their update archive.
+LEGACY_BINS = [b for b in BINS if b != "openmuse"]
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
            "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc")
 DIST = Path("dist")
@@ -18,7 +20,10 @@ VERSION = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"][
 def package(target, root):
     windows = "windows" in target
     DIST.mkdir(exist_ok=True)
-    with tarfile.open(DIST / f"llm-harnesses-bundle-{target}.tar.gz", "w:gz") as bundle:
+    with (
+        tarfile.open(DIST / f"llm-harnesses-bundle-{target}.tar.gz", "w:gz") as legacy,
+        tarfile.open(DIST / f"llm-harnesses-bundle-v2-{target}.tar.gz", "w:gz") as bundle,
+    ):
         for binary in BINS:
             name = binary + (".exe" if windows else "")
             path = root / name
@@ -26,6 +31,8 @@ def package(target, root):
             if marker != f"llm-harnesses:wrapper-v1:{VERSION}":
                 raise ValueError(f"Unexpected version of {binary}")
             bundle.add(path, arcname=name)
+            if binary in LEGACY_BINS:
+                legacy.add(path, arcname=name)
             if windows:
                 with zipfile.ZipFile(DIST / f"{binary}-{target}.zip", "w", zipfile.ZIP_DEFLATED) as z:
                     z.write(path, name)
@@ -35,13 +42,18 @@ def package(target, root):
 
 
 def verify(target):
+    verify_bundle(target, "", LEGACY_BINS)
+    verify_bundle(target, "v2-", BINS)
+
+
+def verify_bundle(target, generation, binaries):
     windows = "windows" in target
     suffix = ".zip" if windows else ".tar.gz"
-    with tarfile.open(DIST / f"llm-harnesses-bundle-{target}.tar.gz") as bundle:
-        names = [b + (".exe" if windows else "") for b in BINS]
+    with tarfile.open(DIST / f"llm-harnesses-bundle-{generation}{target}.tar.gz") as bundle:
+        names = [b + (".exe" if windows else "") for b in binaries]
         if bundle.getnames() != names:
             raise ValueError("Incomplete bundle")
-        for binary, name in zip(BINS, names):
+        for binary, name in zip(binaries, names):
             path = DIST / f"{binary}-{target}{suffix}"
             if windows:
                 with zipfile.ZipFile(path) as z:
@@ -59,7 +71,7 @@ def manifest(tag):
     for target in TARGETS:
         verify(target)
     files = sorted(DIST.glob("*.tar.gz")) + sorted(DIST.glob("*.zip"))
-    if len(files) != len(TARGETS) * (1 + len(BINS)):
+    if len(files) != len(TARGETS) * (2 + len(BINS)):
         raise ValueError("Unexpected asset count")
     assets = {f.name: {"sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
                        "size": f.stat().st_size} for f in files}

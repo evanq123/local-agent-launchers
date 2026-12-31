@@ -19,13 +19,73 @@ pub struct ReasoningOption {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ReasoningProfile {
+    #[serde(
+        default,
+        deserialize_with = "read_range",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub range: Option<ReasoningRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
     #[serde(default)]
     pub options: BTreeMap<String, ReasoningOption>,
 }
 
+/// Dimensionless effort, never a token budget. Zero is separate from the positive grid.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReasoningRange {
+    pub min: u8,
+    pub max: u8,
+    pub step: u8,
+    pub default: u8,
+    pub disabled: u8,
+    pub presets: BTreeMap<String, u8>,
+}
+
+fn read_range<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<ReasoningRange>, D::Error> {
+    // Malformed optional metadata must never cost a client its named choices.
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
+impl ReasoningRange {
+    fn contains(&self, n: u8) -> bool {
+        n == 0 || (self.min..=self.max).contains(&n) && (n - self.min).is_multiple_of(self.step)
+    }
+}
+
 impl ReasoningProfile {
+    pub fn exact_range(&self) -> Option<&ReasoningRange> {
+        let range = self.range.as_ref()?;
+        let default = self.default.as_deref()?;
+        (range.min > 0
+            && range.min <= range.max
+            && range.max <= 100
+            && range.disabled == 0
+            && range.step > 0
+            && range.step <= 100
+            && range.contains(range.max)
+            && range.presets.len() == self.options.len()
+            && self.has_disable()
+            && range.presets.get(default) == Some(&range.default)
+            && self
+                .options
+                .keys()
+                .any(|id| range.presets.get(id) == Some(&0))
+            && range.presets.iter().all(|(id, &value)| {
+                self.options.contains_key(id)
+                    && range.contains(value)
+                    && id.len() <= 48
+                    && id.starts_with(|c: char| c.is_ascii_lowercase())
+                    && id.bytes().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-')
+                    })
+                    && (matches!(id.as_str(), "none" | "off") == (value == 0))
+            }))
+        .then_some(range)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.options.is_empty()
     }
@@ -45,12 +105,21 @@ impl ReasoningProfile {
     }
 }
 
-/// Normalize effort aliases (`off` / `fast` -> `none`).
+/// Normalize the `off` alias for disabled reasoning.
 pub fn normalize_effort(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "fast" => "none".to_string(),
+        "off" => "none".to_string(),
         other => other.to_string(),
     }
+}
+
+pub(crate) fn reject_fast_effort(raw: &str) -> Result<()> {
+    if raw.trim().eq_ignore_ascii_case("fast") {
+        return Err(Error::msg(
+            "'fast' is not a reasoning effort. Use --fast on a supported OpenClaude or OpenCodex model, or --effort none to disable reasoning.",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a requested effort against an optional model reasoning profile.
@@ -61,6 +130,21 @@ pub fn resolve_effort(
     profile: Option<&ReasoningProfile>,
     model_id: &str,
 ) -> Result<Option<String>> {
+    resolve_launch_effort(requested, profile, model_id, false)
+}
+
+pub fn resolve_launch_effort(
+    requested: Option<&str>,
+    profile: Option<&ReasoningProfile>,
+    model_id: &str,
+    exact_transport: bool,
+) -> Result<Option<String>> {
+    if exact_transport
+        && requested.is_none_or(|s| s.trim().eq_ignore_ascii_case("default"))
+        && let Some(range) = profile.and_then(ReasoningProfile::exact_range)
+    {
+        return Ok(Some(range.default.to_string()));
+    }
     let Some(raw) = requested else {
         return Ok(None);
     };
@@ -69,7 +153,27 @@ pub fn resolve_effort(
         return Ok(None);
     }
     if trimmed.eq_ignore_ascii_case("default") {
+        if let Some(default) = profile.and_then(|p| p.default.as_deref()) {
+            reject_fast_effort(default)?;
+            if default.parse::<f64>().is_ok() {
+                return Err(Error::msg("A named reasoning default is required."));
+            }
+        }
         return Ok(profile.and_then(|p| p.default.clone()));
+    }
+    reject_fast_effort(trimmed)?;
+    if trimmed.parse::<f64>().is_ok() {
+        if exact_transport
+            && let Some(range) = profile.and_then(ReasoningProfile::exact_range)
+            && let Ok(value) = trimmed.parse::<u8>()
+            && value.to_string() == trimmed
+            && range.contains(value)
+        {
+            return Ok(Some(trimmed.to_string()));
+        }
+        return Err(Error::msg(format!(
+            "Exact effort '{trimmed}' is unavailable for this client and model '{model_id}'. Use a supported preset."
+        )));
     }
     let normalized = normalize_effort(trimmed);
     if let Some(prof) = profile.filter(|p| !p.options.is_empty()) {

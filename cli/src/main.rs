@@ -1,5 +1,6 @@
-//! Optional umbrella CLI (`llm-harnesses`) dispatching to all 9 standalone harness crates.
+//! Optional umbrella CLI (`llm-harnesses`) dispatching to all standalone harness crates.
 
+mod doctor;
 mod playwright;
 use harness_core::config::WorkspaceConfig;
 use harness_core::contract::LaunchContext;
@@ -12,6 +13,7 @@ use serde_json::json;
 const ALL_HARNESSES: &[&str] = &[
     "openclaude",
     "opencodex",
+    "openmuse",
     "opencode",
     "qwencode",
     "pi",
@@ -23,9 +25,10 @@ const ALL_HARNESSES: &[&str] = &[
 
 fn dispatch_harness(name: &str, args: &[String]) -> Result<i32> {
     match name {
-        "openclaude" => openclaude_harness::run(args),
+        "openclaude" => openclaude_harness::run_with_umbrella(args, true),
         "opencodex" => opencodex_harness::run(args),
-        "opencode" | "opencode2" => opencode_harness::run(args),
+        "openmuse" => openmuse_harness::run(args),
+        "opencode" | "opencode2" => opencode_harness::run_with_umbrella(args, true),
         "qwencode" | "qwen" => qwencode_harness::run(args),
         "pi" => pi_harness::run(args),
         "omp" => omp_harness::run(args),
@@ -45,6 +48,7 @@ fn print_help() {
          \n\
          USAGE:\n\
          \tllm-harnesses list\n\
+         \tllm-harnesses doctor [--endpoint NAME] [--json]\n\
          \tllm-harnesses config init [--force]\n\
          \tllm-harnesses config show\n\
          \tllm-harnesses catalog [--refresh] [--endpoint NAME] [--base-url URL]\n\
@@ -59,7 +63,7 @@ fn print_help() {
          \t{}\n\
          \n\
          NOTE: Every harness can also be built/downloaded as its own standalone binary\n\
-         (e.g. `openclaude`, `opencodex`, `opencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`).",
+         (e.g. `openclaude`, `opencodex`, `openmuse`, `opencode`, `pi`, `omp`, `dsh`, `hermes`, `vibe`).",
         env!("CARGO_PKG_VERSION"),
         ALL_HARNESSES.join(", ")
     );
@@ -81,6 +85,7 @@ fn main_inner(args: &[String]) -> Result<i32> {
             println!("llm-harnesses {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
+        "doctor" => doctor::run(&paths, &args[1..]),
         "list" | "status" => {
             let rows: Vec<_> = ALL_HARNESSES
                 .iter()
@@ -127,7 +132,8 @@ fn main_inner(args: &[String]) -> Result<i32> {
         "catalog" => {
             let refresh = args.iter().any(|a| a == "--refresh");
             let ctx = LaunchContext::load("llm-harnesses", &args[1..], false, false)?;
-            let cat = ctx.discover(refresh)?;
+            let mut cat = ctx.discover(refresh)?;
+            harness_core::order::sort_for_display(&mut cat.models);
             println!("{}", serde_json::to_string_pretty(&cat)?);
             Ok(0)
         }
@@ -168,7 +174,9 @@ fn main_inner(args: &[String]) -> Result<i32> {
                 .ok_or_else(|| Error::msg("Usage: llm-harnesses launch <HARNESS> [ARGS...]"))?;
             dispatch_harness(target, &args[2..])
         }
-        other if ALL_HARNESSES.contains(&other) => dispatch_harness(other, &args[1..]),
+        other if ALL_HARNESSES.contains(&other) || other == "opencode2" => {
+            dispatch_harness(other, &args[1..])
+        }
         other => Err(Error::msg(format!(
             "Unknown command '{other}'. Run `llm-harnesses --help`."
         ))),

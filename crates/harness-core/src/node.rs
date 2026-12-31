@@ -81,10 +81,8 @@ fn directories() -> Vec<PathBuf> {
 }
 
 impl Node {
-    pub fn resolve(requirement: &str) -> Result<Self> {
-        let range = Range::parse(requirement)
-            .map_err(|_| Error::msg(format!("Unsupported Node.js engine range: {requirement}")))?;
-        let candidates = match explicit("LLM_HARNESS_NODE")? {
+    fn candidates() -> Result<Vec<PathBuf>> {
+        Ok(match explicit("LLM_HARNESS_NODE")? {
             Some(path) => {
                 // npm and installed shims run node by name, including through /usr/bin/env.
                 #[cfg(windows)]
@@ -104,7 +102,31 @@ impl Node {
                 .iter()
                 .filter_map(|d| executable_in(d, "node"))
                 .collect(),
-        };
+        })
+    }
+
+    /// Runtime presence only. Diagnostics must not execute binaries found on PATH.
+    pub fn available() -> bool {
+        Self::candidates().is_ok_and(|files| {
+            files.iter().any(|p| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    p.metadata()
+                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                }
+                #[cfg(not(unix))]
+                {
+                    p.is_file()
+                }
+            })
+        })
+    }
+
+    pub fn resolve(requirement: &str) -> Result<Self> {
+        let range = Range::parse(requirement)
+            .map_err(|_| Error::msg(format!("Unsupported Node.js engine range: {requirement}")))?;
+        let candidates = Self::candidates()?;
         let mut seen = Vec::new();
         for binary in candidates {
             let Ok(out) = Command::new(&binary).arg("--version").output() else {

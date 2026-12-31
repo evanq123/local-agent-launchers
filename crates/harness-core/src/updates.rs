@@ -18,6 +18,7 @@ const BINS: &[&str] = &[
     "llm-harnesses",
     "openclaude",
     "opencodex",
+    "openmuse",
     "opencode",
     "opencode2",
     "qwencode",
@@ -56,6 +57,16 @@ fn target(p: Platform) -> Result<String> {
     };
     Ok(format!("{}-{suffix}", p.arch.rust_arch()))
 }
+// Older updaters enforce exact membership and would reject a bundle containing
+// OpenMuse. Keep their original download name and select v2 for new releases.
+fn bundle_name(p: Platform, ver: &str) -> Result<String> {
+    let generation = if version(ver)? < [0, 6, 0] { "" } else { "v2-" };
+    Ok(format!(
+        "llm-harnesses-bundle-{generation}{}.tar.gz",
+        target(p)?
+    ))
+}
+
 #[derive(Deserialize)]
 struct Asset {
     name: String,
@@ -97,7 +108,7 @@ impl Release {
         Ok(release)
     }
     fn bundle(&self, p: Platform) -> Result<(&Asset, &str)> {
-        let name = format!("llm-harnesses-bundle-{}.tar.gz", target(p)?);
+        let name = bundle_name(p, self.stable()?)?;
         let asset = self
             .assets
             .iter()
@@ -136,6 +147,7 @@ fn quiet(args: &[String]) -> bool {
             "catalog"
                 | "list"
                 | "status"
+                | "doctor"
                 | "config"
                 | "self-update"
                 | "self-rollback"
@@ -227,6 +239,9 @@ fn recognized(path: &Path, os: Os) -> Result<bool> {
 }
 fn extract(path: &Path, stage: &Path, p: Platform, ver: &str) -> Result<()> {
     let mut expected = names(p);
+    if version(ver)? < [0, 6, 0] {
+        expected.remove(&p.exe_name("openmuse"));
+    }
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(path)?));
     for entry in tar.entries()? {
         let mut e = entry?;
@@ -350,7 +365,8 @@ fn apply(dir: &Path, p: Platform, stage: &Path, state: &Path) -> Result<()> {
     let mut rows = vec![];
     for name in names(p) {
         let dest = dir.join(&name);
-        if !recognized(&dest, p.os)? {
+        // A pinned pre-OpenMuse archive has no replacement for that wrapper.
+        if !stage.join(&name).is_file() || !recognized(&dest, p.os)? {
             continue;
         }
         let old = installer::sha256_file(&dest)?;
@@ -523,6 +539,134 @@ pub(crate) fn run(f: impl FnOnce() -> Result<i32>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run explicitly in CI after building the host wrappers. Use the real packager
+    // and updater without consulting a live release or installing into a user home.
+    #[test]
+    #[ignore = "requires cargo build --workspace and Python 3.11 or newer"]
+    fn standalone_install_update_and_rollback() {
+        use crate::fixture::{FixtureConfig, FixtureServer};
+        use std::process::Command;
+
+        let p = Platform::current().unwrap();
+        let host = target(p).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // Cargo can place the test itself several levels below the deliverables.
+        // Package the host binaries from the explicit build output directory.
+        let binaries = std::env::var_os("LAUNCHER_TEST_BIN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo.join("target/debug"));
+        fs::copy(repo.join("Cargo.toml"), tmp.path().join("Cargo.toml")).unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        assert!(
+            Command::new(python)
+                .current_dir(tmp.path())
+                .arg("-I")
+                .arg(repo.join("scripts/package-release.py"))
+                .arg(&host)
+                .arg(binaries)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let archive = tmp.path().join("dist").join(bundle_name(p, VERSION).unwrap());
+        let stage = tempfile::tempdir_in(tmp.path()).unwrap();
+        extract(&archive, stage.path(), p, VERSION).unwrap();
+
+        let bin = tmp.path().join("user bin");
+        let profile = tmp.path().join("portable home");
+        let state = bin.join(".llm-harnesses-updates");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir(&profile).unwrap();
+        let launcher = bin.join(p.exe_name("llm-harnesses"));
+        let qwen = bin.join(p.exe_name("qwen"));
+        fs::copy(stage.path().join(p.exe_name("llm-harnesses")), &launcher).unwrap();
+        // The umbrella also handles catalog. Use it to simulate a different prior
+        // wrapper while keeping both executable images intact on macOS.
+        fs::copy(&launcher, &qwen).unwrap();
+        let prior = installer::sha256_file(&qwen).unwrap();
+        let next = installer::sha256_file(&stage.path().join(p.exe_name("qwen"))).unwrap();
+        assert_ne!(prior, next);
+
+        let run = |exe: &Path, args: &[&str]| {
+            let mut cmd = Command::new(exe);
+            cmd.current_dir(&profile)
+                .env_clear()
+                .env("HOME", &profile)
+                .env("LLM_HARNESS_HOME", &profile)
+                .env("LLM_HARNESSES_NO_UPDATE_CHECK", "1");
+            #[cfg(windows)]
+            cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+                .env("USERPROFILE", &profile);
+            let output = cmd.args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        run(&launcher, &["config", "init"]);
+        run(&launcher, &["config", "show"]);
+        let muse = stage.path().join(p.exe_name("openmuse"));
+        let status = run(&muse, &["status"]);
+        assert_eq!(run(&launcher, &["launch", "openmuse", "status"]), status);
+        let row: serde_json::Value = serde_json::from_slice(&status).unwrap();
+        assert_eq!(row["harness"], "openmuse");
+        assert_eq!(row["installed"], false);
+        let paths = HarnessPaths::from_root(&profile);
+        assert!(paths.config_file().is_file());
+        let endpoint = |model: &str, key: &str| {
+            let mut fixture = FixtureConfig::openai(model, Some(key.into()));
+            fixture.models_payload = Some(serde_json::json!({"data": [{"id": model}]}));
+            FixtureServer::start(fixture).unwrap()
+        };
+        let first = endpoint("first", "one");
+        let second = endpoint("second", "two");
+        let config = format!(
+            r#"default_endpoint = "alpha"
+[endpoints.alpha]
+base_url = "{}"
+auth = {{ mode = "file", path = "first-key" }}
+[endpoints.beta]
+base_url = "{}"
+auth = {{ mode = "file", path = "second-key" }}
+"#,
+            first.base_url(),
+            second.base_url()
+        );
+        let home = paths.harness_home("qwencode");
+        let saved = [
+            (paths.config_file(), config.as_str()),
+            (paths.config_dir.join("first-key"), "one"),
+            (paths.config_dir.join("second-key"), "two"),
+            (home.join("settings.json"), r#"{"theme":"dark"}"#),
+            (home.join("session.json"), r#"{"id":"saved"}"#),
+        ];
+        for (path, contents) in &saved {
+            platform::atomic_write_str(path, contents, 0o600).unwrap();
+        }
+        let check = |expected: &str| {
+            assert_eq!(installer::sha256_file(&qwen).unwrap(), expected);
+            let a = run(&launcher, &["catalog", "--refresh"]);
+            let b = run(&qwen, &["catalog", "--refresh", "--endpoint", "beta"]);
+            for (bytes, model) in [(a, "first"), (b, "second")] {
+                let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(catalog["models"][0]["id"], model);
+            }
+            assert!(first.errors().is_empty() && second.errors().is_empty());
+            for (path, contents) in &saved {
+                assert_eq!(fs::read_to_string(path).unwrap(), *contents);
+            }
+        };
+        check(&prior);
+        apply(&bin, p, stage.path(), &state).unwrap();
+        check(&next);
+        run(&launcher, &["self-rollback"]);
+        check(&prior);
+    }
+
     #[test]
     fn wrapper_updates_leave_absent_browsers_and_old_releases_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -587,8 +731,16 @@ mod tests {
         r.draft = false;
         assert_eq!(r.stable().unwrap(), "1.2.3");
         assert!(r.bundle(p).is_err());
+        assert_eq!(
+            bundle_name(p, "0.5.1").unwrap(),
+            format!("llm-harnesses-bundle-{}.tar.gz", target(p).unwrap())
+        );
+        assert_eq!(
+            bundle_name(p, "0.6.0").unwrap(),
+            format!("llm-harnesses-bundle-v2-{}.tar.gz", target(p).unwrap())
+        );
         r.assets.push(Asset {
-            name: format!("llm-harnesses-bundle-{}.tar.gz", target(p).unwrap()),
+            name: bundle_name(p, "1.2.3").unwrap(),
             size: 2,
             digest: None,
         });

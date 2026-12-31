@@ -4,6 +4,7 @@ members = [
     "crates/harness-core",
     "harnesses/openclaude",
     "harnesses/opencodex",
+    "harnesses/openmuse",
     "harnesses/opencode",
     "harnesses/qwencode",
     "harnesses/pi",
@@ -15,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/evanq123/local-agent-launchers"

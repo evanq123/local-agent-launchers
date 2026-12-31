@@ -333,7 +333,7 @@ def run(args, root, url, ca):
     (conf / "local-ca.pem").write_bytes(ca)
     (conf / "ca-bundle.pem").write_bytes((root / "public.pem").read_bytes() + ca)
     (conf / "config.toml").write_text(
-        f'default_endpoint="local"\n[endpoints.local]\nbase_url="{url}/v1"\nauth={{mode="none"}}\n'
+        f'default_endpoint="local"\n[endpoints.local]\nbase_url="{url}/v1"\nmetadata="litellm"\nauth={{mode="none"}}\n'
     )
     nvm = root / "nvm"
     old_bin = nvm / "versions/node/v22.0.0/bin"
@@ -427,6 +427,8 @@ def run(args, root, url, ca):
     env["LLM_HARNESS_HOME"] = str(home)
     rows = json.loads(cli("llm-harnesses", "list"))
     assert all(r["home"].startswith(str(home)) for r in rows)
+    assert json.loads(cli("openmuse", "status"))["home"] == str(home / "data/homes/openmuse")
+    assert MODEL in cli("openmuse", "catalog", "--refresh")
     assert sum(r["installed"] and bool(r["binary"]) for r in rows) == 2
     assert list((home / "cache/catalogs").glob("*.json"))
     refresh()

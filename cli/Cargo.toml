@@ -13,6 +13,7 @@ path = "src/main.rs"
 harness-core.workspace = true
 openclaude-harness = { path = "../harnesses/openclaude" }
 opencodex-harness = { path = "../harnesses/opencodex" }
+openmuse-harness = { path = "../harnesses/openmuse" }
 opencode-harness = { path = "../harnesses/opencode" }
 qwencode-harness = { path = "../harnesses/qwencode" }
 pi-harness = { path = "../harnesses/pi" }

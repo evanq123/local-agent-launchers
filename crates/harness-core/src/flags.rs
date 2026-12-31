@@ -11,6 +11,7 @@ pub struct WrapperFlags {
     pub wire_api: Option<WireApi>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub fast: bool,
     pub provider: Option<String>,
     pub pick_model: bool,
     pub allow_unknown_model: bool,
@@ -27,6 +28,15 @@ pub fn parse_wrapper_flags(
     args: &[String],
     consume_model: bool,
     consume_provider: bool,
+) -> Result<WrapperFlags> {
+    parse_launch_flags(args, consume_model, consume_provider, false)
+}
+
+pub(crate) fn parse_launch_flags(
+    args: &[String],
+    consume_model: bool,
+    consume_provider: bool,
+    consume_fast: bool,
 ) -> Result<WrapperFlags> {
     let mut out = WrapperFlags::default();
     let mut i = 0usize;
@@ -52,6 +62,9 @@ pub fn parse_wrapper_flags(
             let Some(next) = args.get(*idx) else {
                 return Err(Error::msg(format!("Expected a value for {name}")));
             };
+            if consume_fast && next == "--fast" {
+                return Err(Error::msg(format!("Expected a value for {name} before --fast")));
+            }
             Ok(next.clone())
         };
 
@@ -76,7 +89,15 @@ pub fn parse_wrapper_flags(
                     .push(take_value(&mut i, eq_val, "--allow-cloud")?);
             }
             "--effort" => {
-                out.effort = Some(take_value(&mut i, eq_val, "--effort")?);
+                let effort = take_value(&mut i, eq_val, "--effort")?;
+                crate::reasoning::reject_fast_effort(&effort)?;
+                out.effort = Some(effort);
+            }
+            "--fast" if consume_fast => {
+                if eq_val.is_some() {
+                    return Err(Error::msg("--fast takes no value. Omit it for normal speed."));
+                }
+                out.fast = true;
             }
             "--model" | "-m" if consume_model => {
                 out.model = Some(take_value(&mut i, eq_val, flag)?);

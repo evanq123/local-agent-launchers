@@ -1,4 +1,4 @@
-//! Endpoint profiles, model capability overrides, and workspace configuration.
+//! Endpoint profiles, model capability overrides, and launcher configuration.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,6 +45,24 @@ pub enum ReasoningTransport {
     OpenaiEffort,
     ChatTemplateKwargs,
     None,
+}
+
+impl ReasoningTransport {
+    pub fn allows_exact_effort(self) -> bool {
+        matches!(self, Self::Auto | Self::OpenaiEffort)
+    }
+}
+
+/// Extra discovery requests beyond the standard model list. Only query services
+/// explicitly enabled for this endpoint, as requests can include credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataMode {
+    #[default]
+    None,
+    Litellm,
+    LlamaCpp,
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -108,6 +126,8 @@ pub struct EndpointConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub catalog_file: Option<String>,
+    #[serde(default)]
+    pub metadata: MetadataMode,
     #[serde(default = "default_discovery_timeout")]
     pub discovery_timeout_secs: u64,
     #[serde(default = "default_generation_timeout")]
@@ -148,6 +168,7 @@ impl Default for EndpointConfig {
             auth: AuthConfig::Auto,
             headers: BTreeMap::new(),
             catalog_file: None,
+            metadata: MetadataMode::None,
             discovery_timeout_secs: default_discovery_timeout(),
             generation_timeout_secs: default_generation_timeout(),
             disable_client_timeouts: true,
@@ -345,51 +366,13 @@ impl Default for WorkspaceConfig {
     }
 }
 
-/// Legacy `config/gateway.local.json` reader for seamless migration.
-#[derive(Debug, Deserialize)]
-struct LegacyGatewayJson {
-    gateway_url: Option<String>,
-    catalog_file: Option<String>,
-    client_key_file: Option<String>,
-    discovery_timeout: Option<u64>,
-    generation_timeout_seconds: Option<u64>,
-}
-
 impl WorkspaceConfig {
     pub fn load(paths: &HarnessPaths) -> Result<Self> {
         let mut cfg = if paths.config_file().is_file() {
             let text = fs::read_to_string(paths.config_file())?;
             toml::from_str::<WorkspaceConfig>(&text)?
         } else {
-            let mut default_cfg = Self::default();
-            // Seamless backward compatibility with legacy gateway.local.json if present.
-            if let Some(ref legacy_root) = paths.legacy_root {
-                let legacy_file = legacy_root.join("config/gateway.local.json");
-                if legacy_file.is_file()
-                    && let Ok(text) = fs::read_to_string(&legacy_file)
-                        && let Ok(legacy) = serde_json::from_str::<LegacyGatewayJson>(&text) {
-                            let ep = default_cfg
-                                .endpoints
-                                .entry("local".to_string())
-                                .or_default();
-                            if let Some(url) = legacy.gateway_url {
-                                ep.base_url = url;
-                            }
-                            if let Some(cat) = legacy.catalog_file.filter(|s| !s.trim().is_empty()) {
-                                ep.catalog_file = Some(cat);
-                            }
-                            if let Some(key) = legacy.client_key_file.filter(|s| !s.trim().is_empty()) {
-                                ep.auth = AuthConfig::File { path: key };
-                            }
-                            if let Some(t) = legacy.discovery_timeout {
-                                ep.discovery_timeout_secs = t;
-                            }
-                            if let Some(t) = legacy.generation_timeout_seconds {
-                                ep.generation_timeout_secs = t;
-                            }
-                        }
-            }
-            default_cfg
+            Self::default()
         };
 
         if paths.model_overrides_file().is_file() {
@@ -403,9 +386,8 @@ impl WorkspaceConfig {
             cfg.model_overrides.extend(extra.model_overrides);
         }
 
-        if cfg.endpoints.is_empty() {
-            cfg.endpoints
-                .insert("local".to_string(), EndpointConfig::default());
+        if cfg.default_endpoint == default_endpoint_name() {
+            cfg.endpoints.entry(default_endpoint_name()).or_default();
         }
         for (name, ep) in &mut cfg.endpoints {
             if ep.name.is_empty() || ep.name == "local" {
@@ -436,21 +418,20 @@ impl WorkspaceConfig {
             .or(harness_endpoint)
             .unwrap_or(&self.default_endpoint);
 
-        let mut ep = if let Some(found) = self.endpoints.get(selected_name) {
-            found.clone()
-        } else if cli_endpoint.is_some() || env_endpoint.is_some() {
-            return Err(Error::msg(format!(
+        let mut ep = self.endpoints.get(selected_name).cloned().ok_or_else(|| {
+            Error::msg(format!(
                 "Unknown endpoint profile '{selected_name}'. Available: {}",
                 self.endpoints
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
-            )));
-        } else {
-            EndpointConfig::default()
-        };
+            ))
+        })?;
 
+        // Nested launcher commands use this as the profile selector. An optional
+        // display name inside a table must never alias another profile.
+        ep.name = selected_name.to_string();
         let configured_url = ep.normalized_base_url();
         let mut explicit_url_override = false;
         if let Some(url) = cli_base_url.filter(|u| !u.trim().is_empty()) {
@@ -470,13 +451,12 @@ impl WorkspaceConfig {
             }
         }
 
-        if configured_url != ep.normalized_base_url() {
+        let url_changed = configured_url != ep.normalized_base_url();
+        if url_changed {
             ep.headers.clear();
+            ep.metadata = MetadataMode::None;
             ep.anthropic_base_url = None;
             ep.catalog_file = None;
-            if !matches!(ep.auth, AuthConfig::Auto) {
-                ep.auth = AuthConfig::None;
-            }
         }
         ep.validate_headers()?;
         if let Some(root) = &ep.anthropic_base_url
@@ -485,18 +465,13 @@ impl WorkspaceConfig {
             ep.anthropic_base_url = Some(validate_url(root)?);
         }
 
-        if let Some(var) = cli_api_key_env.filter(|v| !v.trim().is_empty()) {
-            ep.auth = AuthConfig::Env {
-                var: var.trim().to_string(),
-            };
-        } else if let Ok(key_file) = std::env::var("LLM_GATEWAY_KEY_FILE") {
-            let trimmed = key_file.trim();
-            if !trimmed.is_empty() {
-                ep.auth = AuthConfig::File {
-                    path: trimmed.to_string(),
-                };
-            }
-        }
+        ep.auth = crate::auth::scoped_auth(
+            harness,
+            &ep,
+            selected_name == self.default_endpoint,
+            url_changed,
+            cli_api_key_env,
+        );
 
         if let Some(wire) = cli_wire_api {
             ep.wire_api = wire;
@@ -518,12 +493,32 @@ impl WorkspaceConfig {
 
     pub fn resolve_cloud_policy(&self, harness: &str, cli_allow: &[String]) -> CloudPolicy {
         let per_harness = self.harnesses.get(harness).and_then(|h| h.cloud.as_ref());
-        CloudPolicy::resolve(&self.cloud, per_harness, cli_allow)
+        let mut policy = CloudPolicy::resolve(&self.cloud, per_harness, cli_allow);
+        for ep in self.endpoints.values() {
+            if let AuthConfig::Env { var } = &ep.auth {
+                policy.gateway_vars.insert(var.to_ascii_uppercase());
+            }
+        }
+        policy
+    }
+
+    pub fn launch_policy(
+        &self,
+        harness: &str,
+        cli_allow: &[String],
+        endpoint: &EndpointConfig,
+    ) -> CloudPolicy {
+        let mut policy = self.resolve_cloud_policy(harness, cli_allow);
+        policy.gateway_scope = Some(crate::auth::gateway_scope(harness, endpoint));
+        if let AuthConfig::Env { var } = &endpoint.auth {
+            policy.gateway_vars.insert(var.to_ascii_uppercase());
+        }
+        policy
     }
 
     pub fn sample_toml() -> &'static str {
         r#"# llm-harnesses configuration
-# Default behavior: local-only endpoints, telemetry disabled, all cloud providers off.
+# The default profile points to a local endpoint and requests telemetry opt-outs.
 
 default_endpoint = "local"
 
@@ -535,14 +530,19 @@ known_max_output_tokens = 65536
 [endpoints.local]
 base_url = "http://127.0.0.1:4000/v1"
 wire_api = "responses"  # current Codex requires Responses
-# If the gateway serves Messages under a separate prefix, set its root here:
+# Optional metadata requests send the same credentials as /models.
+# Set "litellm" for /model/info, "llamacpp" for /props or "all" for both.
+metadata = "none"
+# For a separate Messages prefix, set its trusted root here.
 # anthropic_base_url = "http://127.0.0.1:4000/anthropic"
 # headers = { X-Workload = "interactive" }  # nonsecret values only, use auth for keys
 # compat.exclude_models = ["*embed*", "*rerank*"]  # optional model ID globs
-# auth = { mode = "auto" }  # auto checks LLM_GATEWAY_API_KEY, key file, then keyless
+# auth = { mode = "auto" }  # automatic keys apply only to the configured default endpoint
+# Bind other profiles with env/file. For a URL override, use --api-key-env VAR to opt in.
 # auth = { mode = "none" }
 # auth = { mode = "env", var = "LLM_GATEWAY_API_KEY" }
-# auth = { mode = "file", path = "~/.config/llm-harnesses/gateway-key" }
+# Relative key and catalog paths resolve from the configuration directory.
+# auth = { mode = "file", path = "gateway-key" }
 
 [endpoints.ollama]
 base_url = "http://127.0.0.1:11434/v1"
@@ -557,6 +557,10 @@ auth = { mode = "none" }
 [cloud]
 mode = "none"          # "none" | "allowlist" | "all"
 providers = []         # e.g. ["openai", "anthropic", "gemini", "openrouter"]
+
+# Example per-harness endpoint selection:
+# [harnesses.openmuse]
+# endpoint = "local"
 
 # Example per-harness cloud opt-in:
 # [harnesses.opencode.cloud]

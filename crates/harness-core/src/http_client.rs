@@ -70,7 +70,19 @@ pub fn download_agent(timeout_secs: u64) -> Result<ureq::Agent> {
 }
 
 pub fn get_json(url: &str, bearer: Option<&str>, timeout_secs: u64) -> Result<Value> {
-    get_json_with_headers(url, bearer, timeout_secs, &Default::default())
+    get_json_with_headers(url, bearer, timeout_secs, &Default::default()).map_err(|e|e.error)
+}
+
+// Preserve the status without inspecting a server-controlled error message or body.
+pub(crate) struct ApiFailure {
+    pub status: Option<u16>,
+    pub error: Error,
+}
+
+impl ApiFailure {
+    fn other(error: Error) -> Self {
+        Self { status: None, error }
+    }
 }
 
 pub(crate) fn get_json_with_headers(
@@ -78,8 +90,8 @@ pub(crate) fn get_json_with_headers(
     bearer: Option<&str>,
     timeout_secs: u64,
     headers: &std::collections::BTreeMap<String, String>,
-) -> Result<Value> {
-    let agent = api_agent(timeout_secs)?;
+) -> std::result::Result<Value, ApiFailure> {
+    let agent = api_agent(timeout_secs).map_err(ApiFailure::other)?;
     let mut req = agent.get(url).set("Accept", "application/json");
     for (name, value) in headers {
         req = req.set(name, value);
@@ -88,24 +100,18 @@ pub(crate) fn get_json_with_headers(
         req = req.set("Authorization", &format!("Bearer {token}"));
     }
     match req.call() {
-        Ok(resp) => {
-            let status = resp.status();
-            if (300..400).contains(&status) {
-                return Err(Error::msg(
-                    "API redirects are refused; configure the final endpoint URL",
-                ));
-            }
-            resp.into_json::<Value>()
-                .map_err(|e| Error::msg(format!("Invalid JSON response from {url}: {e}")))
-        }
-        Err(ureq::Error::Status(code, _)) => {
-            Err(Error::msg(format!("HTTP {code} from {}", host_label(url))))
-        }
-        Err(ureq::Error::Transport(t)) => Err(Error::msg(format!(
-            "Cannot reach API at {} ({})",
-            host_label(url),
-            t.kind()
+        Ok(resp) if (300..400).contains(&resp.status()) => Err(ApiFailure::other(Error::msg(
+            "API redirects are refused. Configure the final endpoint URL.",
         ))),
+        Ok(resp) => resp.into_json::<Value>()
+            .map_err(|_| ApiFailure::other(Error::msg("Invalid JSON response from the endpoint"))),
+        Err(ureq::Error::Status(code, _)) => Err(ApiFailure {
+            status: Some(code),
+            error: Error::msg(format!("HTTP {code} from {}", host_label(url))),
+        }),
+        Err(ureq::Error::Transport(t)) => Err(ApiFailure::other(Error::msg(format!(
+            "Cannot reach API ({})", t.kind()
+        )))),
     }
 }
 

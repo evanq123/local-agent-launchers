@@ -187,7 +187,9 @@ pub fn install(paths: &HarnessPaths, bulk: bool) -> Result<i32> {
         .arg(&home)
         .arg(std::path::absolute(paths.harness_home("openclaude"))?);
     if paths.isolated_homes {
-        cmd.arg(std::path::absolute(paths.harness_home("opencodex"))?);
+        for harness in ["opencodex", "openmuse"] {
+            cmd.arg(std::path::absolute(paths.harness_home(harness))?);
+        }
     }
     if !cmd
         .env_remove("NODE_OPTIONS")

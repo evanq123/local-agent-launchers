@@ -10,14 +10,26 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Keep host binaries inside the updater's production size limits.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --workspace
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check standalone installation, OpenMuse dispatch, update and rollback
+        env:
+          LAUNCHER_TEST_BIN_DIR: ${{ github.workspace }}/target/debug
+        run: |
+          cargo build --locked --workspace
+          cargo test --locked -p harness-core --lib updates::tests::standalone_install_update_and_rollback -- --ignored --exact
 
   release-binaries:
     name: Build (${{ matrix.target }})
@@ -59,7 +71,7 @@ jobs:
             & $launcher $verb playwright
             if ($LASTEXITCODE -ne 0) { throw "Playwright $verb failed" }
           }
-          foreach ($client in @('openclaude', 'opencodex')) {
+          foreach ($client in @('openclaude', 'opencodex', 'openmuse')) {
             if (!(Test-Path "$env:LLM_HARNESS_HOME/data/homes/$client/skills/playwright-cli/SKILL.md")) {
               throw "Missing $client skill"
             }
@@ -85,7 +97,7 @@ jobs:
           pattern: wrappers-*
           merge-multiple: true
           path: dist
-      - name: Verify all bundles and write release manifest
+      - name: Verify legacy and complete wrapper bundles and write release manifest
         run: |
           python3 scripts/package-release.py manifest "$GITHUB_REF_NAME"
           (cd dist && sha256sum -c SHA256SUMS)
